@@ -1,6 +1,6 @@
 import "dotenv/config";
 import { serve } from "@hono/node-server";
-import { createAuditService, deriveAuditKey } from "./audit.js";
+import { createAuditService, deriveAuditKeys } from "./audit.js";
 import { createApp } from "./app.js";
 import { configuredLogoutUris, loadConfig } from "./config.js";
 import { createDatabase } from "./database/client.js";
@@ -52,8 +52,10 @@ const identity = createIdentityService(
   config.bootstrapPermissionGrants,
 );
 const keys = await createKeyService(config, identity, db);
+const derivedAuditKeys = deriveAuditKeys(config.cookieKeys);
 const audit = createAuditService(db, {
-  key: deriveAuditKey(config.cookieKeys),
+  key: derivedAuditKeys[0]!,
+  verificationKeys: derivedAuditKeys,
   retentionDays: config.auditRetentionDays,
 });
 const sessions = createSessionService(db, {

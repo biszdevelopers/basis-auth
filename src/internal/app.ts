@@ -293,8 +293,7 @@ export function createInternalApp(
         if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
           throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
         }
-        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
-        return audit.verifyChain({ limit: Number.isFinite(limit) ? limit : undefined });
+        return audit.verifyChain();
       }));
     }
     if (management.outbox) {

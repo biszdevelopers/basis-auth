@@ -102,9 +102,15 @@ export async function verifyRequestObject(input: {
   if (parsed.exp <= nowSeconds) {
     fail("Request object has expired");
   }
+  if (parsed.exp - nowSeconds > MAX_LIFETIME_SECONDS) {
+    fail("Request object lifetime must not exceed 10 minutes");
+  }
   if (parsed.iat !== undefined) {
     if (typeof parsed.iat !== "number" || !Number.isFinite(parsed.iat)) {
       fail("Request object iat must be a number");
+    }
+    if (parsed.iat > nowSeconds + 30) {
+      fail("Request object iat is too far in the future");
     }
     if (parsed.iat > parsed.exp) {
       fail("Request object iat must not be after exp");
@@ -112,8 +118,6 @@ export async function verifyRequestObject(input: {
     if (parsed.exp - parsed.iat > MAX_LIFETIME_SECONDS) {
       fail("Request object lifetime must not exceed 10 minutes");
     }
-  } else if (parsed.exp - nowSeconds > MAX_LIFETIME_SECONDS) {
-    fail("Request object lifetime must not exceed 10 minutes");
   }
   if (parsed.nbf !== undefined) {
     if (typeof parsed.nbf !== "number" || !Number.isFinite(parsed.nbf)) {

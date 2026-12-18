@@ -38,6 +38,14 @@ import { verifyClientAssertion } from "./protocol/client-assertion.js";
 import { verifyDpopProof } from "./protocol/dpop.js";
 import { verifyRequestObject } from "./protocol/request-object.js";
 import { scopesCover } from "./scopes.js";
+import { activeSecretKeyId } from "../security/secret-hash.js";
+
+function secretHashUsesOldKey(encoded: string | null | undefined): boolean {
+  if (!encoded?.startsWith("hmac-sha256:")) return false;
+  const kid = encoded.split(":")[1];
+  const active = activeSecretKeyId();
+  return Boolean(active && kid !== active);
+}
 
 // function c(x: string | undefined) {
 //   if (!x) return "..."
@@ -232,9 +240,10 @@ export function createOAuthService(
       if (!primaryMatched && !previousMatched) {
         throw new OAuthError("invalid_client", "Client authentication failed", 401, 14004);
       }
-      if (primaryMatched && secret && client.secretHash?.startsWith("scrypt:") && typeof db.update === "function") {
+      if (primaryMatched && secret && typeof db.update === "function" &&
+        (client.secretHash?.startsWith("scrypt:") || secretHashUsesOldKey(client.secretHash))) {
         await db.update(oidcClients).set({ secretHash: await hashClientSecret(secret) })
-          .where(and(eq(oidcClients.clientId, clientId), eq(oidcClients.secretHash, client.secretHash)));
+          .where(and(eq(oidcClients.clientId, clientId), eq(oidcClients.secretHash, client.secretHash!)));
         clientCache.invalidate(clientId);
       }
     }
@@ -257,7 +266,7 @@ export function createOAuthService(
 
   function clientJwks(client: OAuthClient): JWK[] | undefined {
     const keys = client.metadata.jwks?.keys;
-    return keys?.length ? keys as unknown as JWK[] : undefined;
+    return Array.isArray(keys) && keys.length ? keys as unknown as JWK[] : undefined;
   }
 
   async function authenticateClientRequest(input: {
@@ -274,7 +283,9 @@ export function createOAuthService(
         if (client.metadata.public) {
           throw new OAuthError("invalid_client", "Public clients cannot use mTLS authentication", 401, 14004);
         }
-        const thumbprints = client.metadata.mtlsCertificateThumbprints ?? [];
+        const thumbprints = Array.isArray(client.metadata.mtlsCertificateThumbprints)
+          ? client.metadata.mtlsCertificateThumbprints
+          : [];
         if (!thumbprints.includes(input.clientCertificateThumbprint.toLowerCase())) {
           throw new OAuthError("invalid_client", "mTLS certificate is not registered for this client", 401, 14004);
         }
@@ -309,7 +320,7 @@ export function createOAuthService(
     } catch {
       throw new OAuthError("invalid_client", "Client assertion is invalid", 401, 14004);
     }
-    if (!(await consumeReplayKey("client-assertion", `${assertionClientId}:${jti}`, Math.floor(Date.now() / 1000) + 600))) {
+    if (!(await consumeReplayKey("client-assertion", `${assertionClientId}:${jti}`, Math.floor(Date.now() / 1000) + 900))) {
       throw new OAuthError("invalid_client", "Client assertion was already used", 401, 14004);
     }
     return client;
@@ -499,11 +510,24 @@ export function createOAuthService(
     )
       ? suppliedSession
       : undefined;
+    if (promptValues.has("none") && promptValues.size > 1) {
+      throw new OAuthError("invalid_request", "prompt=none cannot be combined with other prompt values", 400);
+    }
     if (promptValues.has("none") && !allowedSession) {
       throw new OAuthError("login_required", "The user is not currently signed in", 400);
     }
     if (promptValues.has("none")) {
-      throw new OAuthError("consent_required", "Interactive consent is required", 400);
+      let needsConsent = false;
+      if (client.requireConsent) {
+        const [consent] = await db.select().from(authorizationConsents).where(and(
+          eq(authorizationConsents.userId, allowedSession!.userId),
+          eq(authorizationConsents.clientId, client.clientId),
+        )).limit(1);
+        needsConsent = !consent || !scopesCover(consent.scopes, scopes) || !consent.resources.includes(resource);
+      }
+      if (needsConsent) {
+        throw new OAuthError("consent_required", "Interactive consent is required", 400);
+      }
     }
     const id = crypto.randomUUID();
     const interactionToken = randomToken(32);
@@ -523,6 +547,10 @@ export function createOAuthService(
       authenticatedAt: allowedSession?.authenticatedAt,
       expiresAt: new Date(Date.now() + 10 * 60 * 1000),
     });
+    if (promptValues.has("none")) {
+      const autoRedirect = await completeAuthorization(id);
+      return { id, interactionToken, autoRedirect };
+    }
     return { id, interactionToken };
   }
 

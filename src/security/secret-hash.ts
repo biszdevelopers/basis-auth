@@ -97,6 +97,14 @@ export async function hashSecret(secret: string): Promise<string> {
   return createDefaultSecretHasher().hash(secret);
 }
 
+export function activeSecretKeyId(): string | undefined {
+  const raw = process.env.OIDC_COOKIE_KEYS?.trim();
+  if (!raw) return undefined;
+  const first = raw.split(",")[0]?.trim();
+  if (!first) return undefined;
+  return createHash("sha256").update(first).digest("hex").slice(0, 12);
+}
+
 export async function verifySecret(secret: string, encoded: string | null): Promise<boolean> {
   return createDefaultSecretHasher().verify(secret, encoded);
 }

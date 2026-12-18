@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import type { Database } from "../database/client.js";
-import { webhookDeliveries } from "../database/schema.js";
+import { resourceServers, webhookDeliveries } from "../database/schema.js";
+import { backchannelLogoutUriSchema } from "../config.js";
 import { postBackchannel } from "./logout.js";
 import type { KeyService } from "./keys.js";
 
@@ -24,7 +25,9 @@ export function backoffMs(attempts: number): number {
 }
 
 export function eventKeyFor(event: WebhookEvent): string {
-  return event.type === "logout" ? `logout:${event.jti}` : `revoke:${event.jti}`;
+  return event.type === "logout"
+    ? `logout:${event.jti}`
+    : `revoke:${event.jti}:${event.validAfter}`;
 }
 
 export function createWebhookOutbox(
@@ -93,6 +96,22 @@ export function createWebhookOutbox(
   async function attempt(id: string): Promise<boolean> {
     const row = await claim(id);
     if (!row) return false;
+    const [resource] = await db.select({ uris: resourceServers.backchannelLogoutUris })
+      .from(resourceServers).where(eq(resourceServers.audience, row.audience)).limit(1);
+    const stillConfigured = Boolean(
+      resource &&
+      resource.uris.includes(row.uri) &&
+      backchannelLogoutUriSchema.safeParse(row.uri).success,
+    );
+    if (!stillConfigured) {
+      await db.update(webhookDeliveries).set({
+        status: "cancelled",
+        leaseUntil: null,
+        lastError: "destination removed",
+        updatedAt: now(),
+      }).where(eq(webhookDeliveries.id, id));
+      return false;
+    }
     const event = row.payload as unknown as WebhookEvent;
     let delivered = false;
     try {
@@ -177,7 +196,11 @@ export function createWebhookOutbox(
   async function prune(retentionDays = 30): Promise<number> {
     const cutoff = new Date(now().getTime() - retentionDays * 24 * 60 * 60 * 1000);
     const deleted = await db.delete(webhookDeliveries).where(and(
-      or(eq(webhookDeliveries.status, "delivered"), eq(webhookDeliveries.status, "failed")),
+      or(
+        eq(webhookDeliveries.status, "delivered"),
+        eq(webhookDeliveries.status, "failed"),
+        eq(webhookDeliveries.status, "cancelled"),
+      ),
       lte(webhookDeliveries.updatedAt, cutoff),
     )).returning({ id: webhookDeliveries.id });
     return deleted.length;

@@ -23,6 +23,7 @@ import { hashToken, randomToken } from "../oauth/crypto.js";
 import { OAuthError } from "../oauth/errors.js";
 import { assertClientAllowsEmail, type OAuthService } from "../oauth/service.js";
 import type { SessionService } from "../oauth/sessions.js";
+import { hasSameOrigin } from "../security/origin.js";
 import {
   generateRecoveryCodes,
   hashRecoveryCode,
@@ -131,8 +132,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
   };
 
   const sameOrigin: MiddlewareHandler = async (c, next) => {
-    const origin = c.req.header("origin");
-    if (origin && origin !== expectedOrigin) {
+    if (!hasSameOrigin(c, expectedOrigin)) {
       return c.json({ error: "forbidden" }, 403);
     }
     await next();
@@ -377,7 +377,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
     return c.json({ remaining: active.length });
   });
 
-  app.post("/oauth/passkey/options", requireFeature(passkeysEnabled), async (c) => {
+  app.post("/oauth/passkey/options", requireFeature(passkeysEnabled), sameOrigin, async (c) => {
     const bridgeToken = getCookie(c, BRIDGE_COOKIE);
     if (!bridgeToken) return c.json({ error: "invalid_request" }, 400);
     const request = await oauth.getAuthorization(bridgeToken);
@@ -399,7 +399,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
     return c.json(options);
   });
 
-  app.post("/oauth/passkey/login", requireFeature(passkeysEnabled), async (c) => {
+  app.post("/oauth/passkey/login", requireFeature(passkeysEnabled), sameOrigin, async (c) => {
     const parsed = passkeyLoginSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const bridgeToken = getCookie(c, BRIDGE_COOKIE);
@@ -462,14 +462,14 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
       .where(eq(passkeyCredentials.id, stored.id));
 
     const authRequest = await authorizeLogin(request.id, bridgeToken, user);
+    await oauth.attachUser(authRequest.id, user.id, new Date());
     const sessionToken = await sessions.create(user.id, ["passkey"]);
     setCookie(c, SSO_COOKIE, sessionToken, ssoCookieOptions(config));
-    await oauth.attachUser(authRequest.id, user.id, new Date());
     deleteCookie(c, WEBAUTHN_COOKIE, webauthnCookieDeleteOptions(config, "/oauth"));
     return c.json({ ok: true });
   });
 
-  app.post("/oauth/recovery/login", requireFeature(recoveryCodesEnabled), async (c) => {
+  app.post("/oauth/recovery/login", requireFeature(recoveryCodesEnabled), sameOrigin, async (c) => {
     const parsed = recoveryLoginSchema.safeParse(await parseJsonBody(c));
     if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
     const bridgeToken = getCookie(c, BRIDGE_COOKIE);
@@ -500,9 +500,9 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
     const user = await identity.findUser(used.userId);
     if (!user || user.disabled) return c.json({ error: "recovery_failed" }, 401);
     const authRequest = await authorizeLogin(request.id, bridgeToken, user);
+    await oauth.attachUser(authRequest.id, user.id, new Date());
     const sessionToken = await sessions.create(user.id, ["recovery"]);
     setCookie(c, SSO_COOKIE, sessionToken, ssoCookieOptions(config));
-    await oauth.attachUser(authRequest.id, user.id, new Date());
     return c.json({ ok: true, requiresPasskeyEnrollment: true });
   });
 

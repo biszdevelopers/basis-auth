@@ -17,6 +17,7 @@ import { recordAccessTokenRevocation } from "../oauth/access-token-revocations.j
 import type { SessionService } from "../oauth/sessions.js";
 import { SSO_COOKIE } from "./routes.js";
 import { ssoCookieOptions } from "./passkeys.js";
+import { hasSameOrigin } from "../security/origin.js";
 
 export interface AccountRouteDeps {
   config: AppConfig;
@@ -35,8 +36,7 @@ export function createAccountRoutes(deps: AccountRouteDeps) {
     await next();
   };
   const sameOrigin: MiddlewareHandler = async (c, next) => {
-    const origin = c.req.header("origin");
-    if (origin && origin !== issuerOrigin) return c.json({ error: "forbidden" }, 403);
+    if (!hasSameOrigin(c, issuerOrigin)) return c.json({ error: "forbidden" }, 403);
     await next();
   };
 

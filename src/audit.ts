@@ -1,5 +1,5 @@
 import { createHmac, hkdfSync } from "node:crypto";
-import { and, desc, eq, lt, sql } from "drizzle-orm";
+import { and, desc, eq, gt, lt, sql } from "drizzle-orm";
 import type { Database } from "./database/client.js";
 import { auditEvents } from "./database/schema.js";
 
@@ -8,7 +8,7 @@ const AUDIT_KEY_INFO = "basis-auth:audit-hmac:v1";
 const DEFAULT_RETENTION_DAYS = 365;
 const DEFAULT_LIST_LIMIT = 50;
 const MAX_LIST_LIMIT = 200;
-const MAX_VERIFY_ROWS = 10_000;
+const MAX_VERIFY_ROWS = 1000;
 const MAX_METADATA_DEPTH = 5;
 const MAX_METADATA_STRING_LENGTH = 512;
 const SENSITIVE_KEY_FRAGMENTS = [
@@ -59,7 +59,7 @@ export interface AuditListInput {
 }
 
 export interface AuditVerifyInput {
-  limit?: number;
+  batchSize?: number;
 }
 
 export interface AuditVerifyResult {
@@ -82,17 +82,24 @@ export interface AuditHashFields {
 }
 
 export function deriveAuditKey(cookieKeys: readonly string[]): Buffer {
-  const firstKey = cookieKeys[0];
-  if (firstKey === undefined || firstKey.length < 32) {
-    throw new Error("Audit key derivation requires a cookie key of at least 32 characters");
-  }
-  return Buffer.from(hkdfSync(
-    "sha256",
-    Buffer.from(firstKey, "utf8"),
-    Buffer.from(AUDIT_KEY_SALT, "utf8"),
-    Buffer.from(AUDIT_KEY_INFO, "utf8"),
-    32,
-  ));
+  const key = deriveAuditKeys(cookieKeys)[0];
+  if (!key) throw new Error("Audit key derivation requires at least one cookie key");
+  return key;
+}
+
+export function deriveAuditKeys(cookieKeys: readonly string[]): Buffer[] {
+  return cookieKeys.map((cookieKey) => {
+    if (cookieKey.length < 32) {
+      throw new Error("Audit key derivation requires a cookie key of at least 32 characters");
+    }
+    return Buffer.from(hkdfSync(
+      "sha256",
+      Buffer.from(cookieKey, "utf8"),
+      Buffer.from(AUDIT_KEY_SALT, "utf8"),
+      Buffer.from(AUDIT_KEY_INFO, "utf8"),
+      32,
+    ));
+  });
 }
 
 function isSensitiveKey(key: string): boolean {
@@ -171,8 +178,15 @@ function normalizeLimit(value: number | undefined, fallback: number, max: number
   return Math.min(max, Math.max(1, Math.floor(value)));
 }
 
-export function createAuditService(db: Database, options: { key: Buffer; retentionDays?: number }) {
+export function createAuditService(db: Database, options: {
+  key: Buffer;
+  verificationKeys?: readonly Buffer[];
+  retentionDays?: number;
+}) {
   const key = options.key;
+  const verificationKeys = [key, ...(options.verificationKeys ?? [])].filter(
+    (candidate, index, all) => all.findIndex((entry) => entry.equals(candidate)) === index,
+  );
   const retentionDays = options.retentionDays ?? DEFAULT_RETENTION_DAYS;
 
   async function log(input: AuditEventInput): Promise<void> {
@@ -238,22 +252,28 @@ export function createAuditService(db: Database, options: { key: Buffer; retenti
    * be verified without an external anchor.
    */
   async function verifyChain(input: AuditVerifyInput = {}): Promise<AuditVerifyResult> {
-    const limit = normalizeLimit(input.limit, MAX_VERIFY_ROWS, MAX_VERIFY_ROWS);
-    const rows = await db.select().from(auditEvents)
-      .orderBy(auditEvents.id)
-      .limit(limit);
-
+    const batchSize = Math.min(5000, Math.max(1, input.batchSize ?? 1000));
     let previousHash: string | null = null;
     let checked = 0;
-    for (const row of rows) {
-      checked += 1;
-      if (previousHash !== null && row.prevHash !== previousHash) {
-        return { valid: false, checked, brokenAtId: row.id };
+    let afterId = 0;
+    while (true) {
+      const rows = await db.select().from(auditEvents)
+        .where(gt(auditEvents.id, afterId))
+        .orderBy(auditEvents.id)
+        .limit(batchSize);
+      if (rows.length === 0) break;
+      for (const row of rows) {
+        checked += 1;
+        if (previousHash !== null && row.prevHash !== previousHash) {
+          return { valid: false, checked, brokenAtId: row.id };
+        }
+        if (!verificationKeys.some((candidate) => buildAuditHash(candidate, row.prevHash, row) === row.eventHash)) {
+          return { valid: false, checked, brokenAtId: row.id };
+        }
+        previousHash = row.eventHash;
       }
-      if (buildAuditHash(key, row.prevHash, row) !== row.eventHash) {
-        return { valid: false, checked, brokenAtId: row.id };
-      }
-      previousHash = row.eventHash;
+      afterId = rows[rows.length - 1]!.id;
+      if (rows.length < batchSize) break;
     }
     return { valid: true, checked };
   }

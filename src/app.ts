@@ -36,6 +36,7 @@ import { createAccountRoutes } from "./auth/account-routes.js";
 import { metrics, metricsMiddleware } from "./observability.js";
 import { pkceChallenge, randomToken } from "./oauth/crypto.js";
 import { isRasterContentType } from "./security/images.js";
+import { hasSameOrigin, isCrossSiteRequest } from "./security/origin.js";
 
 const SSO_COOKIE = "basis_sso";
 const INTERACTION_COOKIE = "basis_bridge_id";
@@ -101,6 +102,9 @@ async function oauthRequestBody(c: Context): Promise<OAuthRequestBody> {
 function clientCredentials(c: Context, body: OAuthRequestBody, allowBodySecret = false) {
   const clientAssertion = formValue(body, "client_assertion");
   if (clientAssertion) {
+    if (!formValue(body, "client_id")) {
+      throw new OAuthError("invalid_client", "client_id is required with client_assertion", 401);
+    }
     if (c.req.header("authorization")) {
       throw new OAuthError("invalid_client", "Use only one client authentication method", 401);
     }
@@ -348,10 +352,8 @@ export function createApp(
     ...(features.clientAssertions ? {
       token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
     } : {}),
-    ...(features.jar ? {
-      request_parameter_supported: true,
-      request_uri_parameter_supported: true,
-    } : {}),
+    ...(features.jar ? { request_parameter_supported: true } : {}),
+    request_uri_parameter_supported: features.par,
   };
   const oauthAuthorizationServerConfiguration = {
     issuer: config.issuer,
@@ -373,10 +375,8 @@ export function createApp(
     ...(features.clientAssertions ? {
       token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
     } : {}),
-    ...(features.jar ? {
-      request_parameter_supported: true,
-      request_uri_parameter_supported: true,
-    } : {}),
+    ...(features.jar ? { request_parameter_supported: true } : {}),
+    request_uri_parameter_supported: features.par,
   };
 
   const limiter = new RateLimiter({ windowMs: 60_000, max: 120 });
@@ -456,7 +456,9 @@ export function createApp(
   app.use("*", secureHeaders());
   app.use("*", async (c, next) => {
     await next();
-    c.header("Content-Security-Policy", csp);
+    if (!c.res.headers.has("content-security-policy")) {
+      c.header("Content-Security-Policy", csp);
+    }
     c.header("X-Frame-Options", "DENY");
     c.header("Referrer-Policy", "no-referrer");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
@@ -584,7 +586,10 @@ export function createApp(
     return user ? { session, user } : undefined;
   }
 
-  app.get("/api/me", async (c) => {
+  app.get(
+    "/api/me",
+    rateLimit(limiter, limitKey("me")),
+    async (c) => {
     const current = await currentSession(c);
     if (!current || current.user.disabled) return c.json({ error: "unauthorized" }, 401);
     const { session, user } = current;
@@ -601,8 +606,14 @@ export function createApp(
     });
   });
 
-  app.get("/api/picture/:userId", async (c) => {
+  app.get(
+    "/api/picture/:userId",
+    rateLimit(limiter, limitKey("picture")),
+    async (c) => {
     const userId = c.req.param("userId");
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(userId)) {
+      return c.json({ error: "not_found" }, 404);
+    }
     const user = await identity.findUser(userId);
     if (
       !user?.picture ||
@@ -643,8 +654,6 @@ export function createApp(
   app.use("/oauth/clients/:clientId", rateLimit(limiter, limitKey("client-info")));
   app.use("/oauth/userinfo", rateLimit(limiter, limitKey("userinfo")));
   app.use("/oauth/logout", rateLimit(limiter, limitKey("logout")));
-  app.use("/api/me", rateLimit(limiter, limitKey("me")));
-  app.use("/api/picture/:userId", rateLimit(limiter, limitKey("picture")));
   if (allowedOrigins.length > 0) {
     app.use("/oauth/token", corsMiddleware(allowedOrigins));
     app.use("/oauth/userinfo", corsMiddleware(allowedOrigins));
@@ -760,6 +769,9 @@ export function createApp(
       return c.html(await loadIndexHtml());
     }
 
+    if (started.autoRedirect) {
+      return c.redirect(started.autoRedirect, 302);
+    }
     setCookie(c, INTERACTION_COOKIE, started.interactionToken, {
       ...cookieOptions,
       path: "/oauth",
@@ -1051,15 +1063,25 @@ export function createApp(
   });
 
   const logout = async (c: Context) => {
-    if (c.req.method === "POST") {
-      const origin = c.req.header("origin");
-      const site = c.req.header("sec-fetch-site");
-      const issuerOrigin = new URL(config.issuer).origin;
-      if (
-        (origin && origin !== issuerOrigin) ||
-        (site && site !== "same-origin" && site !== "none")
-      ) {
-        return c.json({ error: "forbidden", error_description: "Cross-site logout is not allowed" }, 403);
+    const issuerOrigin = new URL(config.issuer).origin;
+    if (c.req.method === "POST" && !hasSameOrigin(c, issuerOrigin)) {
+      return c.json({ error: "forbidden", error_description: "Cross-site logout is not allowed" }, 403);
+    }
+    const ssoToken = getCookie(c, SSO_COOKIE);
+    const existingSession = sessions.find ? await sessions.find(ssoToken) : undefined;
+    const crossSite = isCrossSiteRequest(c, issuerOrigin);
+    if (crossSite) {
+      const hint = c.req.query("id_token_hint");
+      if (!hint) {
+        return c.json({ error: "invalid_request", error_description: "Cross-site logout requires id_token_hint" }, 400);
+      }
+      try {
+        const payload = await keys.verifyIdTokenHint(hint);
+        if (existingSession && payload.sub !== existingSession.userId) {
+          throw new Error("hint subject mismatch");
+        }
+      } catch {
+        return c.json({ error: "forbidden", error_description: "Logout hint is invalid" }, 403);
       }
     }
     const postLogout = c.req.query("post_logout_redirect_uri");
@@ -1069,6 +1091,7 @@ export function createApp(
         const hint = c.req.query("id_token_hint");
         if (!hint) throw new Error("missing hint");
         const payload = await keys.verifyIdTokenHint(hint);
+        if (existingSession && payload.sub !== existingSession.userId) throw new Error("hint subject mismatch");
         const audience = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
         if (typeof audience !== "string" || !audience) throw new Error("missing audience");
         const requestedClientId = c.req.query("client_id");
@@ -1088,8 +1111,6 @@ export function createApp(
         }, 400);
       }
     }
-    const ssoToken = getCookie(c, SSO_COOKIE);
-    const existingSession = sessions.find ? await sessions.find(ssoToken) : undefined;
     await sessions.destroy(ssoToken);
     deleteCookie(c, SSO_COOKIE, deleteCookieOptions);
     const interactionToken = getCookie(c, INTERACTION_COOKIE);
@@ -1138,6 +1159,10 @@ export function createApp(
     app.use("/oauth/recovery/*", authBodyLimit, rateLimit(limiter, limitKey("recovery")));
     app.use("/oauth/preprovision/*", authBodyLimit, rateLimit(limiter, limitKey("preprovision")));
     app.use("/account/*", authBodyLimit, rateLimit(limiter, limitKey("account")));
+    app.use("/account/*", async (c, next) => {
+      c.header("Cache-Control", "no-store");
+      await next();
+    });
     app.use("/oauth/passkey/*", auditFeature("auth.passkey"));
     app.use("/oauth/recovery/*", auditFeature("auth.recovery"));
     app.use("/oauth/preprovision/*", auditFeature("auth.preprovision"));
@@ -1160,7 +1185,10 @@ export function createApp(
     app.route("/", passkeyRoutes);
     app.route("/", createAccountRoutes({ config: { ...config, features }, db, identity, sessions }));
     if (features.accountCenter || features.passkeys || features.recoveryCodes) {
-      app.get("/account", async (c) => c.html(await loadIndexHtml()));
+      app.get("/account", async (c) => {
+        c.header("Cache-Control", "no-store");
+        return c.html(await loadIndexHtml());
+      });
     }
   }
 

@@ -50,7 +50,11 @@ export async function runMaintenance(db: Database, options: MaintenanceOptions =
     )).returning({ id: authorizationSessions.id }),
     db.delete(webhookDeliveries).where(and(
       or(lte(webhookDeliveries.createdAt, webhookCutoff), lte(webhookDeliveries.updatedAt, webhookCutoff)),
-      or(eq(webhookDeliveries.status, "failed"), eq(webhookDeliveries.status, "delivered")),
+      or(
+        eq(webhookDeliveries.status, "failed"),
+        eq(webhookDeliveries.status, "delivered"),
+        eq(webhookDeliveries.status, "cancelled"),
+      ),
     )).returning({ id: webhookDeliveries.id }),
     db.delete(auditEvents).where(lte(auditEvents.createdAt, auditCutoff)).returning({ id: auditEvents.id }),
   ]);
