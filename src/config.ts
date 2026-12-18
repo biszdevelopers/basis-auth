@@ -58,6 +58,9 @@ const clientBaseSchema = z.object({
   permissions: permissionDefinitionsSchema.default({}),
   defaultPermissions: z.array(z.string().trim().min(1)).default([]),
   resources: z.array(z.string().min(1)).min(1, "Each client must use at least one resource"),
+  mtlsCertificateThumbprints: z.array(
+    z.string().regex(/^[a-fA-F0-9]{64}$/, "mTLS certificate thumbprints must be SHA-256 hex"),
+  ).max(10).transform((values) => values.map((value) => value.toLowerCase())).optional(),
   jwks: z.object({
     keys: z.array(z.record(z.string(), z.unknown())).min(1).max(16),
   }).optional(),
@@ -126,7 +129,7 @@ export const resourceSchema = z.object({
   audience: z.string().min(1),
   name: z.string().trim().min(1).optional(),
   scopes: z.array(z.string().min(1)).default([]),
-  backchannelLogoutUris: z.array(backchannelLogoutUriSchema).optional(),
+  backchannelLogoutUris: z.array(backchannelLogoutUriSchema).max(10).optional(),
   // Legacy single-URL form; prefer backchannelLogoutUris.
   backchannelLogoutUri: backchannelLogoutUriSchema.nullable().optional(),
 });
@@ -172,6 +175,7 @@ const environmentSchema = z.object({
   INTERNAL_USER_READ_RESOURCES_JSON: optionalJsonArray,
   TRUSTED_PROXY_CIDRS: z.string().default("127.0.0.1/8,::1/128"),
   OUTBOUND_PRIVATE_ALLOWLIST: z.string().default(""),
+  MTLS_CLIENT_CERT_HEADER: z.string().regex(/^[a-z0-9-]+$/i).max(64).optional(),
   MANAGEMENT_PORTAL_CLIENT_ID: z.string().min(1),
   MANAGEMENT_PORTAL_AUDIENCE: z.string().min(1),
   MANAGEMENT_PORTAL_SCOPE: z.string().min(1).default("noesis.access"),
@@ -212,6 +216,9 @@ export type BootstrapPermissionGrant = z.infer<typeof bootstrapGrantSchema>;
 
 export function configuredLogoutUris(resource: ResourceSeed): string[] | undefined {
   if (resource.backchannelLogoutUris !== undefined) {
+    if (resource.backchannelLogoutUris.length > 10) {
+      throw new Error(`Resource ${resource.audience} may configure at most 10 backchannel logout URIs`);
+    }
     return [...new Set(resource.backchannelLogoutUris)];
   }
   if (resource.backchannelLogoutUri === null) return [];
@@ -276,6 +283,7 @@ export interface AppConfig {
   internalUserReadResources: string[];
   trustedProxyCidrs: string[];
   outboundPrivateAllowlist: string;
+  mtlsClientCertHeader?: string;
   managementPortalClientId: string;
   managementPortalAudience: string;
   managementPortalScope: string;
@@ -351,6 +359,19 @@ export async function loadConfig(source: NodeJS.ProcessEnv = process.env): Promi
     const microsoftIssuer = new URL(env.MICROSOFT_ISSUER);
     if (microsoftIssuer.protocol !== "https:") {
       throw new Error("MICROSOFT_ISSUER must use HTTPS in production");
+    }
+  }
+  if (env.NODE_ENV === "production") {
+    try {
+      const databaseUrl = new URL(env.DATABASE_URL);
+      const host = databaseUrl.hostname.toLowerCase();
+      const local = host === "localhost" || host === "127.0.0.1" || host === "[::1]" || host === "::1";
+      if (!local && !["require", "verify-ca", "verify-full"].includes(databaseUrl.searchParams.get("sslmode") ?? "")) {
+        throw new Error("DATABASE_URL must enable TLS with sslmode=require, verify-ca, or verify-full in production");
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes("DATABASE_URL")) throw error;
+      throw new Error("DATABASE_URL must be a valid PostgreSQL URL");
     }
   }
   if (env.NODE_ENV === "development" && issuerHost !== "localhost" && issuerHost !== "127.0.0.1" && issuerHost !== "::1") {
@@ -474,6 +495,7 @@ export async function loadConfig(source: NodeJS.ProcessEnv = process.env): Promi
     ),
     trustedProxyCidrs: env.TRUSTED_PROXY_CIDRS.split(",").map((value) => value.trim()).filter(Boolean),
     outboundPrivateAllowlist: env.OUTBOUND_PRIVATE_ALLOWLIST,
+    mtlsClientCertHeader: env.MTLS_CLIENT_CERT_HEADER,
     managementPortalClientId: env.MANAGEMENT_PORTAL_CLIENT_ID,
     managementPortalAudience: env.MANAGEMENT_PORTAL_AUDIENCE,
     managementPortalScope: env.MANAGEMENT_PORTAL_SCOPE,

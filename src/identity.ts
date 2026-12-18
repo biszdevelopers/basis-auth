@@ -12,6 +12,7 @@ import {
   users,
 } from "./database/schema.js";
 import { compactPermissionClauses, prunePermissionClauses } from "./permissions.js";
+import { isRasterContentType } from "./security/images.js";
 
 export interface UpstreamIdentity {
   provider: string;
@@ -199,7 +200,7 @@ export function createIdentityService(
             ? {
                 name: user.displayName,
                 picture:
-                  user.picture && user.pictureContentType
+                  user.picture && user.pictureContentType && isRasterContentType(user.pictureContentType)
                     ? `data:${user.pictureContentType};base64,${user.picture.toString("base64")}`
                     : undefined,
               }

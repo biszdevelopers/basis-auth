@@ -1,7 +1,7 @@
 import { eq } from "drizzle-orm";
 import type { Database } from "../database/client.js";
 import { resourceServers } from "../database/schema.js";
-import { secretMatches } from "../database/seed.js";
+import { hashClientSecret, secretMatches } from "../database/seed.js";
 
 export function createResourceVerifier(db: Database) {
   return async (audience: string, secret: string) => {
@@ -12,7 +12,15 @@ export function createResourceVerifier(db: Database) {
       previousSecretExpiresAt: resourceServers.previousSecretExpiresAt,
     }).from(resourceServers).where(eq(resourceServers.audience, audience)).limit(1);
     if (!resource) return false;
-    if (await secretMatches(secret, resource.secretHash)) return true;
+    if (await secretMatches(secret, resource.secretHash)) {
+      if (resource.secretHash.startsWith("scrypt:") && typeof db.update === "function") {
+        await db.update(resourceServers).set({
+          secretHash: await hashClientSecret(secret),
+          updatedAt: new Date(),
+        }).where(eq(resourceServers.audience, audience));
+      }
+      return true;
+    }
     return Boolean(
       resource.previousSecretHash &&
       resource.previousSecretExpiresAt &&

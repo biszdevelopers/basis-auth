@@ -1240,7 +1240,7 @@ async function confirmBackchannelUris(
   if (verified.length) {
     if (await askYesNo(rl, `Save only the ${verified.length} verified URL(s)?`, true)) return verified;
   }
-  return (await askYesNo(rl, "Save the URLs without verification anyway?", false)) ? uris : null;
+  return null;
 }
 
 export async function runRegisterResourceFlow(db: Database): Promise<void> {

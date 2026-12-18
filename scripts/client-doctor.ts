@@ -43,41 +43,16 @@ async function main() {
   );
 
   for (const serverUrl of serverUrls) {
-    let serverStartedAt: string | undefined;
     try {
       const healthResponse = await fetch(`${serverUrl}/health`, {
         headers: { accept: "application/json" },
         signal: AbortSignal.timeout(10_000),
       });
-      const health = await healthResponse.json() as {
-        version?: string;
-        commit?: string | null;
-        startedAt?: string;
-        environment?: string;
-        pid?: number;
-        database?: DatabaseIdentity | null;
-      };
-      if (health.version === undefined) {
-        process.stderr.write(
-          `WARNING: ${serverUrl} does not expose build identity; it is running an older build.\n`,
-        );
+      const health = await healthResponse.json() as { status?: string };
+      if (!healthResponse.ok || health.status !== "ok") {
+        throw new Error(`unhealthy response (${healthResponse.status})`);
       }
-      process.stdout.write(
-        `Server ${serverUrl}: ${healthResponse.status} ` +
-        `version=${health.version ?? "unknown"} commit=${health.commit ?? "unknown"} ` +
-        `startedAt=${health.startedAt ?? "unknown"} environment=${health.environment ?? "unknown"} ` +
-        `pid=${health.pid ?? "unknown"}\n`,
-      );
-      process.stdout.write(`Server database: ${databaseLabel(health.database)}\n`);
-      serverStartedAt = health.startedAt;
-      if (
-        localDatabase && health.database &&
-        databaseLabel(localDatabase) !== databaseLabel(health.database)
-      ) {
-        process.stderr.write(
-          "WARNING: the local database does not match the running server database.\n",
-        );
-      }
+      process.stdout.write(`Server ${serverUrl}: ${healthResponse.status} ok\n`);
     } catch (error) {
       process.stderr.write(
         `Server ${serverUrl} did not answer /health: ${error instanceof Error ? error.message : "unknown error"}\n`,
@@ -97,15 +72,6 @@ async function main() {
       process.stdout.write(`${await clientResponse.text()}\n`);
       if (!clientResponse.ok) {
         process.exitCode = 1;
-        if (
-          localClient &&
-          serverStartedAt &&
-          localClient.updatedAt.toISOString() > serverStartedAt
-        ) {
-          process.stderr.write(
-            "WARNING: the local client was written after the server started; the server may be stale.\n",
-          );
-        }
       }
     } catch (error) {
       process.stderr.write(

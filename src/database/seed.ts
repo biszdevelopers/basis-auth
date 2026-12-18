@@ -44,6 +44,7 @@ export interface StoredClientMetadata extends Record<string, unknown> {
   public: boolean;
   scopes: string[];
   resourceScopes?: Record<string, string[]>;
+  mtlsCertificateThumbprints?: string[];
   jwks?: { keys: Array<Record<string, unknown>> };
   disabled?: boolean;
 }
@@ -177,6 +178,9 @@ export async function seedConfiguration(
         client.resources.map((resource) => [resource, client.scopes]),
       ),
       ...(client.jwks ? { jwks: client.jwks } : {}),
+      ...(client.mtlsCertificateThumbprints?.length
+        ? { mtlsCertificateThumbprints: client.mtlsCertificateThumbprints }
+        : {}),
       ...(existingMetadata?.disabled === true ? { disabled: true } : {}),
     };
     const secretHash = client.public

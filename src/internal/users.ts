@@ -1,3 +1,4 @@
+import { randomBytes } from "node:crypto";
 import { DelegatedPermissionSet, type Permission } from "@basis/schema/permissions";
 import { and, count, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Database } from "../database/client.js";
@@ -9,11 +10,13 @@ import {
   oidcClients,
   oidcPermissions,
   passkeyCredentials,
+  preprovisionedEnrollments,
   userApplications,
   userPermissions,
   users,
 } from "../database/schema.js";
 import { deriveBasisStudentDetails } from "../identity.js";
+import { hashToken } from "../oauth/crypto.js";
 import { recordAccessTokenRevocation } from "../oauth/access-token-revocations.js";
 import { compactPermissionClauses } from "../permissions.js";
 import { normalizeRasterPicture } from "../security/images.js";
@@ -522,9 +525,52 @@ export function createInternalUserService(
     return { deleted: true, userId };
   }
 
+  async function preprovisionUser(input: {
+    email: string;
+    displayName?: string | null;
+    enrollmentTtlMs?: number;
+  }) {
+    const email = input.email.trim().toLowerCase();
+    if (!emailPattern.test(email) || email.length > 320) {
+      throw new InternalUserError("email must be a valid email address", 400, "invalid_request");
+    }
+    const domain = await emailDomains.resolveEmail(email);
+    if (!domain) throw new InternalUserError("Email domain is not mapped to an organization", 400, "invalid_email_domain");
+    const [existing] = await db.select({ id: users.id }).from(users).where(eq(users.email, email)).limit(1);
+    if (existing) throw new InternalUserError("A user with this email already exists", 409, "user_exists");
+    const id = crypto.randomUUID();
+    const enrollmentToken = randomBytes(32).toString("base64url");
+    const expiresAt = new Date(Date.now() + (input.enrollmentTtlMs ?? 24 * 60 * 60 * 1000));
+    const { studentId, schoolDistrict } = deriveBasisStudentDetails(email);
+    await db.transaction(async (tx) => {
+      await tx.insert(users).values({
+        id,
+        provider: "preprovisioned",
+        upstreamIssuer: "urn:basis-auth:local",
+        upstreamSubject: crypto.randomUUID(),
+        email,
+        emailSuffixId: domain.suffixId,
+        studentId,
+        schoolDistrict,
+        displayName: input.displayName?.trim().slice(0, 200) || null,
+      });
+      await tx.insert(preprovisionedEnrollments).values({
+        id: crypto.randomUUID(),
+        userId: id,
+        tokenHash: hashToken(enrollmentToken),
+        expiresAt,
+      });
+    });
+    return {
+      user: (await findUser(id))!,
+      enrollmentToken,
+      expiresAt: expiresAt.toISOString(),
+    };
+  }
+
   return {
     listUsers, findUser, findPicture, patchUser, findManagementUser, patchManagementUser,
-    exportUser, deleteUser,
+    exportUser, deleteUser, preprovisionUser,
   };
 }
 
