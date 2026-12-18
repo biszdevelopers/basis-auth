@@ -21,7 +21,7 @@ describe("client secret hashing", () => {
     await expect(secretMatches("anything", LEGACY_BOOTSTRAP_RESOURCE_HASH)).resolves.toBe(false);
   });
 
-  it("uses keyed HMAC hashing when cookie keys are configured and still verifies scrypt", async () => {
+  it("uses keyed HMAC hashing when cookie keys are configured", async () => {
     process.env.OIDC_COOKIE_KEYS = "A1b2C3d4E5f6G7h8I9j0K1l2M3n4O5p6Q7r8";
     const encoded = await hashClientSecret("generated-client-secret");
     expect(encoded.startsWith("hmac-sha256:")).toBe(true);

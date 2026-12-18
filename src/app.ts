@@ -828,7 +828,11 @@ export function createApp(
       if (!uid) throw new OAuthError("invalid_request", "Interaction is not found or expired");
       const { request, client } = await oauth.interaction(uid, getCookie(c, INTERACTION_COOKIE));
       if (request.userId) throw new OAuthError("invalid_request", "User is already authenticated");
-      const redirectTo = (await microsoft.begin(request.id, client.organizations)).href;
+      const redirectTo = (
+        await (request.loginHint
+          ? microsoft.begin(request.id, client.organizations, request.loginHint)
+          : microsoft.begin(request.id, client.organizations))
+      ).href;
       if (c.req.header("accept")?.includes("application/json")) {
         return c.json({ redirectTo });
       }

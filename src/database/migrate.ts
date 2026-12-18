@@ -1,7 +1,9 @@
 import "dotenv/config";
+import { fileURLToPath } from "node:url";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { migrate } from "drizzle-orm/node-postgres/migrator";
 import { createDatabase } from "./client.js";
+const migrationsFolder = fileURLToPath(new URL("../../drizzle", import.meta.url));
 
 export async function migrateDatabase(databaseUrl: string) {
   const { pool } = createDatabase(databaseUrl);
@@ -12,7 +14,7 @@ export async function migrateDatabase(databaseUrl: string) {
         process.env.MANAGEMENT_PORTAL_CLIENT_ID ?? "",
         process.env.BASIS_RESOURCE_ROOT_USER_ID ?? "",
       ]);
-      await migrate(drizzle({ client }), { migrationsFolder: "drizzle" });
+      await migrate(drizzle({ client }), { migrationsFolder });
     } finally {
       client.release();
     }

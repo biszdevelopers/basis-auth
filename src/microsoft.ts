@@ -107,6 +107,7 @@ export function createMicrosoftService(
   async function begin(
     authorizationRequestId: string,
     allowedOrganizations: Pick<typeof organizations.$inferSelect, "organizationId">[],
+    loginHint?: string,
   ) {
     if (allowedOrganizations.length === 0) throw new OAuthError("invalid_client"
       , "No organizations are configured for this client", 400, 14005);
@@ -134,6 +135,7 @@ export function createMicrosoftService(
       nonce,
       code_challenge: codeChallenge,
       code_challenge_method: "S256",
+      ...(loginHint ? { login_hint: loginHint } : {}),
     });
   }
 

@@ -79,7 +79,8 @@ export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<Key
       }, pending);
       await db.update(accessTokenRevocations).set({
         deliveredUris: result.delivered ? uris : [...alreadyDelivered],
-        deliveredAt: result.delivered ? new Date() : null,
+        // The outbox owns retries after this point; close the legacy retry row.
+        deliveredAt: new Date(),
       }).where(and(
         eq(accessTokenRevocations.jti, jti),
         eq(accessTokenRevocations.validAfter, event.validAfter),
