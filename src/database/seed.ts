@@ -40,9 +40,11 @@ export interface StoredClientMetadata extends Record<string, unknown> {
   name: string;
   owners: ClientOwner[];
   redirectUris: string[];
+  postLogoutRedirectUris?: string[];
   public: boolean;
   scopes: string[];
   resourceScopes?: Record<string, string[]>;
+  jwks?: { keys: Array<Record<string, unknown>> };
   disabled?: boolean;
 }
 
@@ -168,11 +170,13 @@ export async function seedConfiguration(
       name: client.name ?? client.clientId,
       owners: existingMetadata?.owners ?? [{ id: root?.id ?? defaultClientOwnerId, role: "role.ADMIN" }],
       redirectUris: client.redirectUris,
+      ...(client.postLogoutRedirectUris ? { postLogoutRedirectUris: client.postLogoutRedirectUris } : {}),
       public: client.public,
       scopes: client.scopes,
       resourceScopes: client.resourceScopes ?? Object.fromEntries(
         client.resources.map((resource) => [resource, client.scopes]),
       ),
+      ...(client.jwks ? { jwks: client.jwks } : {}),
       ...(existingMetadata?.disabled === true ? { disabled: true } : {}),
     };
     const secretHash = client.public

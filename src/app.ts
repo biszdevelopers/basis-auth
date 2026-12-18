@@ -28,6 +28,10 @@ import {
 } from "./microsoft.js";
 import { clientIp, rateLimit, RateLimiter } from "./middleware/rateLimit.js";
 import { log } from "./log.js";
+import type { Database } from "./database/client.js";
+import type { AuditService } from "./audit.js";
+import { createPasskeyRoutes } from "./auth/routes.js";
+import { createAccountRoutes } from "./auth/account-routes.js";
 import { pkceChallenge, randomToken } from "./oauth/crypto.js";
 import { isRasterContentType } from "./security/images.js";
 
@@ -93,6 +97,23 @@ async function oauthRequestBody(c: Context): Promise<OAuthRequestBody> {
 }
 
 function clientCredentials(c: Context, body: OAuthRequestBody, allowBodySecret = false) {
+  const clientAssertion = formValue(body, "client_assertion");
+  if (clientAssertion) {
+    if (c.req.header("authorization")) {
+      throw new OAuthError("invalid_client", "Use only one client authentication method", 401);
+    }
+    if (formValue(body, "client_assertion_type") !== "urn:ietf:params:oauth:client-assertion-type:jwt-bearer") {
+      throw new OAuthError("invalid_client", "Unsupported client_assertion_type", 401);
+    }
+    if (formValue(body, "client_secret")) {
+      throw new OAuthError("invalid_client", "Use only one client authentication method", 401);
+    }
+    return {
+      clientId: formValue(body, "client_id") ?? "",
+      clientSecret: undefined as string | undefined,
+      clientAssertion,
+    };
+  }
   const authorization = c.req.header("authorization");
   if (authorization?.startsWith("Basic ")) {
     let decoded: string;
@@ -113,6 +134,7 @@ function clientCredentials(c: Context, body: OAuthRequestBody, allowBodySecret =
     return {
       clientId: decode(decoded.slice(0, separator)),
       clientSecret: decode(decoded.slice(separator + 1)),
+      clientAssertion: undefined as string | undefined,
     };
   }
   const clientSecret = formValue(body, "client_secret");
@@ -122,11 +144,68 @@ function clientCredentials(c: Context, body: OAuthRequestBody, allowBodySecret =
   return {
     clientId: formValue(body, "client_id") ?? "",
     clientSecret: allowBodySecret ? clientSecret : undefined,
+    clientAssertion: undefined as string | undefined,
   };
 }
 
 function acceptsHtml(c: Context) {
   return c.req.method === "GET" && c.req.header("accept")?.includes("text/html");
+}
+
+interface AuthorizeInput {
+  clientId?: string;
+  redirectUri?: string;
+  responseType?: string;
+  scope?: string;
+  resources: string[];
+  state?: string;
+  nonce?: string;
+  codeChallenge?: string;
+  codeChallengeMethod?: string;
+  prompt?: string;
+  maxAge?: number;
+  loginHint?: string;
+}
+
+function buildAuthorizeInput(
+  values: Record<string, string | string[] | undefined>,
+  forcedClientId?: string,
+): AuthorizeInput {
+  const single = (key: string) => {
+    const value = values[key];
+    return Array.isArray(value) ? value[0] : value;
+  };
+  const resources = values.resource === undefined
+    ? []
+    : Array.isArray(values.resource) ? values.resource : [values.resource];
+  const maxAgeRaw = single("max_age");
+  let maxAge: number | undefined;
+  if (maxAgeRaw !== undefined) {
+    if (!/^\d+$/.test(maxAgeRaw)) {
+      throw new OAuthError("invalid_request", "max_age must be a non-negative integer");
+    }
+    maxAge = Number(maxAgeRaw);
+  }
+  const prompt = single("prompt");
+  if (prompt && !/^[A-Za-z _-]{0,200}$/.test(prompt)) {
+    throw new OAuthError("invalid_request", "prompt contains invalid characters");
+  }
+  const clientId = forcedClientId ?? single("client_id");
+  const hint = single("login_hint");
+  return {
+    clientId,
+    redirectUri: single("redirect_uri"),
+    responseType: single("response_type"),
+    scope: single("scope"),
+    resources,
+    state: single("state"),
+    nonce: single("nonce"),
+    codeChallenge: single("code_challenge"),
+    codeChallengeMethod: single("code_challenge_method"),
+    prompt: prompt?.trim() || undefined,
+    maxAge,
+    loginHint: hint?.trim().slice(0, 320) || undefined,
+  };
 }
 
 export function createApp(
@@ -136,6 +215,9 @@ export function createApp(
   sessions: SessionService,
   identity: IdentityService,
   microsoft: MicrosoftService,
+  audit?: AuditService,
+  ready?: () => Promise<boolean>,
+  db?: Database,
 ) {
   const app = new Hono();
   const cookieOptions = {
@@ -217,6 +299,20 @@ export function createApp(
     return c.redirect(redirectTo, 303);
   };
 
+  const features = config.features ?? {
+    passkeys: false,
+    recoveryCodes: false,
+    preprovisioning: false,
+    accountCenter: false,
+    stepUp: false,
+    federation: false,
+    dpop: false,
+    par: false,
+    jar: false,
+    clientAssertions: false,
+    introspection: false,
+  };
+
   const openidConfiguration = {
     issuer: config.issuer,
     authorization_endpoint: `${config.issuer}/oauth/authorize`,
@@ -232,8 +328,22 @@ export function createApp(
     id_token_signing_alg_values_supported: ["RS256"],
     token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
     scopes_supported: ["openid", "profile", "email", "offline_access"],
-    claims_supported: ["sub", "name", "picture", "email"],
+    claims_supported: ["sub", "name", "picture", "email", "auth_time", "nonce"],
     code_challenge_methods_supported: ["S256"],
+    ...(features.par ? {
+      pushed_authorization_request_endpoint: `${config.issuer}/oauth/par`,
+      require_pushed_authorization_requests: false,
+    } : {}),
+    ...(features.introspection ? { introspection_endpoint: `${config.issuer}/oauth/introspect` } : {}),
+    ...(features.dpop ? { dpop_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"] } : {}),
+    ...(features.clientAssertions ? {
+      token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
+      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
+    } : {}),
+    ...(features.jar ? {
+      request_parameter_supported: true,
+      request_uri_parameter_supported: true,
+    } : {}),
   };
   const oauthAuthorizationServerConfiguration = {
     issuer: config.issuer,
@@ -246,6 +356,20 @@ export function createApp(
     grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
     token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
     code_challenge_methods_supported: ["S256"],
+    ...(features.par ? {
+      pushed_authorization_request_endpoint: `${config.issuer}/oauth/par`,
+      require_pushed_authorization_requests: false,
+    } : {}),
+    ...(features.introspection ? { introspection_endpoint: `${config.issuer}/oauth/introspect` } : {}),
+    ...(features.dpop ? { dpop_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"] } : {}),
+    ...(features.clientAssertions ? {
+      token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
+      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
+    } : {}),
+    ...(features.jar ? {
+      request_parameter_supported: true,
+      request_uri_parameter_supported: true,
+    } : {}),
   };
 
   const limiter = new RateLimiter({ windowMs: 60_000, max: 120 });
@@ -256,19 +380,6 @@ export function createApp(
     maxSize,
     onError: (c) => c.json({ error: "payload_too_large", error_description: "Request body is too large" }, 413),
   });
-  const features = config.features ?? {
-    passkeys: false,
-    recoveryCodes: false,
-    preprovisioning: false,
-    accountCenter: false,
-    stepUp: false,
-    federation: false,
-    dpop: false,
-    par: false,
-    jar: false,
-    clientAssertions: false,
-    introspection: false,
-  };
   const csp = [
     "default-src 'self'",
     "script-src 'self'",
@@ -303,6 +414,14 @@ export function createApp(
     await next();
     c.header("Cross-Origin-Resource-Policy", "same-site");
   });
+  app.use("*", async (c, next) => {
+    const incoming = c.req.header("x-request-id");
+    const requestId = incoming && /^[A-Za-z0-9._-]{8,128}$/.test(incoming)
+      ? incoming
+      : crypto.randomUUID();
+    c.header("X-Request-Id", requestId);
+    await next();
+  });
   app.use("*", secureHeaders());
   app.use("*", async (c, next) => {
     await next();
@@ -311,6 +430,29 @@ export function createApp(
     c.header("Referrer-Policy", "no-referrer");
     c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
   });
+  const recordAudit = async (
+    c: Context,
+    input: {
+      actorType: string;
+      actorId?: string | null;
+      action: string;
+      targetType?: string | null;
+      targetId?: string | null;
+      outcome?: "success" | "failure" | "denied";
+      metadata?: Record<string, unknown>;
+    },
+  ) => {
+    if (!audit) return;
+    try {
+      await audit.log({
+        ...input,
+        requestId: c.res.headers.get("X-Request-Id"),
+        ip: clientIp(c, undefined, trustedProxyCidrs),
+      });
+    } catch (error) {
+      log.error(error, "Audit write failed");
+    }
+  };
   app.use("/oauth/*", async (c, next) => {
     if (!["/oauth/jwks"].includes(c.req.path)) c.header("Cache-Control", "no-store");
     await next();
@@ -319,6 +461,16 @@ export function createApp(
     c.header("Cache-Control", "no-store");
     return c.json({ status: "ok" });
   });
+  if (ready) {
+    app.get("/ready", async (c) => {
+      c.header("Cache-Control", "no-store");
+      try {
+        return (await ready()) ? c.json({ status: "ready" }) : c.json({ status: "unavailable" }, 503);
+      } catch {
+        return c.json({ status: "unavailable" }, 503);
+      }
+    });
+  }
 
   app.get("/", async (c) => {
     if (config.environment === "development") {
@@ -449,6 +601,8 @@ export function createApp(
   });
   const authBodyLimit = bodyGuard(64 * 1024);
   app.use("/oauth/token", authBodyLimit, rateLimit(limiter, limitKey("token")));
+  app.use("/oauth/par", authBodyLimit, rateLimit(limiter, limitKey("par")));
+  app.use("/oauth/introspect", authBodyLimit, rateLimit(limiter, limitKey("introspect")));
   app.use("/oauth/revoke", authBodyLimit, rateLimit(limiter, limitKey("revoke")));
   app.use("/oauth/authorize", rateLimit(limiter, limitKey("authorize")));
   app.use("/oauth/interaction/:uid/consent", authBodyLimit, rateLimit(limiter, limitKey("consent")));
@@ -504,20 +658,64 @@ export function createApp(
       deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
     }
 
+    let authorizeInput: AuthorizeInput;
+    try {
+      const requestUri = c.req.query("request_uri");
+      const requestParam = c.req.query("request");
+      if (requestUri) {
+        if (!features.par) throw new OAuthError("invalid_request", "Pushed authorization requests are disabled");
+        const pushed = await oauth.consumePushedAuthorizationRequest(requestUri, c.req.query("client_id"));
+        authorizeInput = buildAuthorizeInput(pushed.params, pushed.clientId);
+      } else if (requestParam) {
+        if (!features.jar) throw new OAuthError("invalid_request", "Request objects are disabled");
+        const clientId = c.req.query("client_id");
+        if (!clientId) throw new OAuthError("invalid_request", "client_id is required with request");
+        const params = await oauth.verifyRequestObjectForClient(clientId, requestParam);
+        authorizeInput = buildAuthorizeInput(params, clientId);
+      } else {
+        authorizeInput = buildAuthorizeInput({
+          client_id: c.req.query("client_id"),
+          redirect_uri: c.req.query("redirect_uri"),
+          response_type: c.req.query("response_type"),
+          scope: c.req.query("scope"),
+          resource: c.req.queries("resource"),
+          state: c.req.query("state"),
+          nonce: c.req.query("nonce"),
+          code_challenge: c.req.query("code_challenge"),
+          code_challenge_method: c.req.query("code_challenge_method"),
+          prompt: c.req.query("prompt"),
+          max_age: c.req.query("max_age"),
+          login_hint: c.req.query("login_hint"),
+        });
+      }
+    } catch (error) {
+      if (!(error instanceof OAuthError)) log.error(error, "Authorization parameter resolution failed");
+      setCookie(c, ERROR_COOKIE, encodeErrorPayload(errorPayload(error)), {
+        ...cookieOptions,
+        httpOnly: false,
+        path: "/oauth",
+        maxAge: 10 * 60,
+      });
+      return c.html(await loadIndexHtml());
+    }
+
     const sso = await sessions.find(getCookie(c, SSO_COOKIE));
     let started;
     try {
       started = await oauth.startAuthorization({
         initialUri,
-        clientId: c.req.query("client_id"),
-        redirectUri: c.req.query("redirect_uri"),
-        responseType: c.req.query("response_type"),
-        scope: c.req.query("scope"),
-        resources: c.req.queries("resource") ?? [],
-        state: c.req.query("state"),
-        nonce: c.req.query("nonce"),
-        codeChallenge: c.req.query("code_challenge"),
-        codeChallengeMethod: c.req.query("code_challenge_method"),
+        clientId: authorizeInput.clientId,
+        redirectUri: authorizeInput.redirectUri,
+        responseType: authorizeInput.responseType,
+        scope: authorizeInput.scope,
+        resources: authorizeInput.resources,
+        state: authorizeInput.state,
+        nonce: authorizeInput.nonce,
+        codeChallenge: authorizeInput.codeChallenge,
+        codeChallengeMethod: authorizeInput.codeChallengeMethod,
+        prompt: authorizeInput.prompt,
+        maxAge: authorizeInput.maxAge,
+        loginHint: authorizeInput.loginHint,
         session: sso ? { userId: sso.userId, authenticatedAt: sso.authenticatedAt } : undefined,
       });
     } catch (error) {
@@ -553,6 +751,9 @@ export function createApp(
       accountId: request.userId,
       csrfToken: csrfToken(request.id),
       microsoftConfigured: Boolean(config.microsoft),
+      passkeysEnabled: features.passkeys,
+      recoveryCodesEnabled: features.recoveryCodes,
+      loginHint: request.loginHint,
     });
   });
 
@@ -565,12 +766,26 @@ export function createApp(
     const body = await c.req.json<{ action?: string }>();
     if (body.action === "deny") {
       const redirectTo = await oauth.denyAuthorization(request);
+      await recordAudit(c, {
+        actorType: request.userId ? "user" : "anonymous",
+        actorId: request.userId,
+        action: "oauth.consent.denied",
+        targetType: "client",
+        targetId: request.clientId,
+      });
       deleteCookie(c, INTERACTION_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
       return c.json({ redirectTo });
     }
     if (body.action !== "allow") return c.json({ error: "invalid_action" }, 400);
     await oauth.grantConsent(request);
     const redirectTo = await oauth.completeAuthorization(request.id);
+    await recordAudit(c, {
+      actorType: request.userId ? "user" : "anonymous",
+      actorId: request.userId,
+      action: "oauth.consent.allowed",
+      targetType: "client",
+      targetId: request.clientId,
+    });
     deleteCookie(c, INTERACTION_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
     return c.json({ redirectTo });
   });
@@ -614,6 +829,14 @@ export function createApp(
       const sessionToken = await sessions.create(result.user.id);
       setCookie(c, SSO_COOKIE, sessionToken, { ...cookieOptions, maxAge: 30 * 24 * 60 * 60 });
       await oauth.attachUser(result.authorizationRequestId, result.user.id, new Date());
+      await recordAudit(c, {
+        actorType: "user",
+        actorId: result.user.id,
+        action: "auth.login.succeeded",
+        targetType: "client",
+        targetId: request.clientId,
+        metadata: { method: "microsoft" },
+      });
       return c.redirect(request.initialUri, 303);
     } catch (error) {
       const payload = microsoftAuthErrorPayload(error);
@@ -621,6 +844,13 @@ export function createApp(
       const description = userFacingMicrosoftAuthError(payload)
         ?? "Upstream Error: Cannot get your authentication information from Microsoft. Try again later.";
       log.error(error, `Microsoft upstream callback failed (${code.code}: ${code.scenario})`);
+      await recordAudit(c, {
+        actorType: "anonymous",
+        action: "auth.login.failed",
+        targetType: "client",
+        outcome: "failure",
+        metadata: { method: "microsoft", code: code.code },
+      });
 
       return frontendFlowError(
         c,
@@ -635,6 +865,19 @@ export function createApp(
     const body = await oauthRequestBody(c);
     const grantType = formValue(body, "grant_type");
     const credentials = clientCredentials(c, body, grantType === "client_credentials");
+    if (credentials.clientAssertion && !features.clientAssertions) {
+      throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
+    }
+    let dpopJkt: string | undefined;
+    const dpopHeader = c.req.header("dpop");
+    if (dpopHeader) {
+      if (!features.dpop) throw new OAuthError("invalid_dpop_proof", "DPoP is disabled", 400);
+      dpopJkt = await oauth.verifyDpop({
+        proof: dpopHeader,
+        method: "POST",
+        url: `${config.issuer}/oauth/token`,
+      });
+    }
     let response: Record<string, unknown>;
     if (grantType === "authorization_code") {
       const code = formValue(body, "code");
@@ -644,40 +887,112 @@ export function createApp(
         ...credentials,
         redirectUri: formValue(body, "redirect_uri"),
         codeVerifier: formValue(body, "code_verifier"),
+        dpopJkt,
       });
     } else if (grantType === "refresh_token") {
       const refreshToken = formValue(body, "refresh_token");
       if (!refreshToken) throw new OAuthError("invalid_request", "refresh_token is required");
-      response = await oauth.exchangeRefreshToken({ refreshToken, ...credentials });
+      response = await oauth.exchangeRefreshToken({ refreshToken, ...credentials, dpopJkt });
     } else if (grantType === "client_credentials") {
       response = await oauth.exchangeClientCredentials({
         ...credentials,
         scope: formValue(body, "scope"),
         resource: formValue(body, "resource"),
+        dpopJkt,
       });
     } else {
       throw new OAuthError("unsupported_grant_type", "Unsupported grant_type");
     }
+    await recordAudit(c, {
+      actorType: "client",
+      actorId: credentials.clientId || "assertion-client",
+      action: `oauth.token.${grantType}`,
+      targetType: "client",
+      targetId: credentials.clientId || "assertion-client",
+    });
     return c.json(response);
   });
 
+  if (features.par) {
+    app.post("/oauth/par", async (c) => {
+      const body = await oauthRequestBody(c);
+      const credentials = clientCredentials(c, body, true);
+      if (credentials.clientAssertion && !features.clientAssertions) {
+        throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
+      }
+      const client = await oauth.authenticateClientRequest({
+        ...credentials,
+        endpointPath: "/oauth/par",
+      });
+      const values: Record<string, string | string[]> = {};
+      for (const key of [
+        "redirect_uri", "response_type", "scope", "resource", "state", "nonce",
+        "code_challenge", "code_challenge_method", "prompt", "max_age", "login_hint",
+      ]) {
+        const value = body[key];
+        if (typeof value === "string") values[key] = value;
+        else if (Array.isArray(value) && key === "resource" && value.every((entry) => typeof entry === "string")) {
+          values[key] = value as string[];
+        }
+      }
+      buildAuthorizeInput(values, client.clientId);
+      const pushed = await oauth.pushAuthorizationRequest(client.clientId, {
+        ...values,
+        client_id: client.clientId,
+      });
+      return c.json({ request_uri: pushed.requestUri, expires_in: pushed.expiresIn }, 201);
+    });
+  }
+
+  if (features.introspection) {
+    app.post("/oauth/introspect", async (c) => {
+      const body = await oauthRequestBody(c);
+      const credentials = clientCredentials(c, body, true);
+      if (credentials.clientAssertion && !features.clientAssertions) {
+        throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
+      }
+      const client = await oauth.authenticateClientRequest({
+        ...credentials,
+        endpointPath: "/oauth/introspect",
+      });
+      const token = formValue(body, "token");
+      if (!token) throw new OAuthError("invalid_request", "token is required");
+      c.header("Cache-Control", "no-store");
+      return c.json(await oauth.introspectToken(token, client.clientId));
+    });
+  }
+
   const userInfo = async (c: Context) => {
     const authorization = c.req.header("authorization");
-    if (!authorization?.startsWith("Bearer ")) {
+    const match = authorization?.match(/^(Bearer|DPoP) ([^\s]+)$/);
+    if (!match) {
       throw new OAuthError("invalid_token", "Bearer access token is required", 401);
     }
     c.header("Cache-Control", "no-store");
-    return c.json(await oauth.userInfo(authorization.slice(7)));
+    return c.json(await oauth.userInfo(match[2]!, {
+      dpopProof: c.req.header("dpop"),
+      method: c.req.method,
+    }));
   };
   app.get("/oauth/userinfo", userInfo);
   app.post("/oauth/userinfo", userInfo);
 
   app.post("/oauth/revoke", async (c) => {
-    const body = await c.req.parseBody();
+    const body = await oauthRequestBody(c);
     const token = formValue(body, "token");
     const credentials = clientCredentials(c, body);
+    if (credentials.clientAssertion && !features.clientAssertions) {
+      throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
+    }
     if (!token) throw new OAuthError("invalid_request", "token is required");
-    await oauth.revoke(token, credentials.clientId, credentials.clientSecret);
+    await oauth.revoke(token, credentials.clientId, credentials.clientSecret, credentials.clientAssertion);
+    await recordAudit(c, {
+      actorType: "client",
+      actorId: credentials.clientId || "assertion-client",
+      action: "oauth.token.revoked",
+      targetType: "client",
+      targetId: credentials.clientId || "assertion-client",
+    });
     return c.body(null, 200);
   });
 
@@ -693,7 +1008,35 @@ export function createApp(
         return c.json({ error: "forbidden", error_description: "Cross-site logout is not allowed" }, 403);
       }
     }
-    await sessions.destroy(getCookie(c, SSO_COOKIE));
+    const postLogout = c.req.query("post_logout_redirect_uri");
+    let postLogoutRedirect: string | undefined;
+    if (postLogout) {
+      try {
+        const hint = c.req.query("id_token_hint");
+        if (!hint) throw new Error("missing hint");
+        const payload = await keys.verifyIdTokenHint(hint);
+        const audience = Array.isArray(payload.aud) ? payload.aud[0] : payload.aud;
+        if (typeof audience !== "string" || !audience) throw new Error("missing audience");
+        const requestedClientId = c.req.query("client_id");
+        if (requestedClientId && requestedClientId !== audience) throw new Error("client mismatch");
+        const client = await oauth.clientById(audience);
+        if (!client) throw new Error("unknown client");
+        const allowed = client.metadata.postLogoutRedirectUris ?? client.metadata.redirectUris;
+        if (!allowed.includes(postLogout)) throw new Error("unregistered redirect");
+        const target = new URL(postLogout);
+        const state = c.req.query("state");
+        if (state) target.searchParams.set("state", state);
+        postLogoutRedirect = target.toString();
+      } catch {
+        return c.json({
+          error: "invalid_request",
+          error_description: "post_logout_redirect_uri or id_token_hint is invalid",
+        }, 400);
+      }
+    }
+    const ssoToken = getCookie(c, SSO_COOKIE);
+    const existingSession = sessions.find ? await sessions.find(ssoToken) : undefined;
+    await sessions.destroy(ssoToken);
     deleteCookie(c, SSO_COOKIE, deleteCookieOptions);
     const interactionToken = getCookie(c, INTERACTION_COOKIE);
     let redirectTo = "/oauth/authorize";
@@ -707,11 +1050,63 @@ export function createApp(
         deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
       }
     }
+    if (postLogoutRedirect) redirectTo = postLogoutRedirect;
+    await recordAudit(c, {
+      actorType: existingSession ? "user" : "anonymous",
+      actorId: existingSession?.userId,
+      action: "auth.logout",
+    });
     if (c.req.header("accept")?.includes("application/json")) return c.json({});
     return c.redirect(redirectTo, 303);
   };
   app.get("/oauth/logout", logout);
   app.post("/oauth/logout", logout);
+
+  if ((features.passkeys || features.recoveryCodes || features.accountCenter) && db) {
+    const passkeyRoutes = createPasskeyRoutes({
+      config: { ...config, features },
+      db,
+      oauth,
+      identity,
+      sessions,
+    });
+    const auditFeature = (action: string): MiddlewareHandler => async (c, next) => {
+      await next();
+      const ok = c.res.status < 400;
+      await recordAudit(c, {
+        actorType: "anonymous",
+        action,
+        outcome: ok ? "success" : "failure",
+        metadata: { status: c.res.status },
+      });
+    };
+    app.use("/oauth/passkey/*", authBodyLimit, rateLimit(limiter, limitKey("passkey")));
+    app.use("/oauth/recovery/*", authBodyLimit, rateLimit(limiter, limitKey("recovery")));
+    app.use("/account/*", authBodyLimit, rateLimit(limiter, limitKey("account")));
+    app.use("/oauth/passkey/*", auditFeature("auth.passkey"));
+    app.use("/oauth/recovery/*", auditFeature("auth.recovery"));
+    app.use("/account/*", auditFeature("account.security"));
+    if (features.stepUp) {
+      app.use("/account/*", async (c, next) => {
+        if (c.req.method === "GET" || c.req.method === "HEAD") {
+          await next();
+          return;
+        }
+        const session = await sessions.find(getCookie(c, SSO_COOKIE));
+        if (!session) return c.json({ error: "unauthorized" }, 401);
+        const age = Date.now() - session.authenticatedAt.getTime();
+        if (age > (config.stepUpMaxAgeSeconds ?? 300) * 1000) {
+          return c.json({ error: "step_up_required", error_description: "Sign in again to continue" }, 403);
+        }
+        await next();
+      });
+    }
+    app.route("/", passkeyRoutes);
+    app.route("/", createAccountRoutes({ config: { ...config, features }, db, identity, sessions }));
+    if (features.accountCenter || features.passkeys || features.recoveryCodes) {
+      app.get("/account", async (c) => c.html(await loadIndexHtml()));
+    }
+  }
 
   if (config.environment !== "test") {
     app.use("/*", async (c, next) => {

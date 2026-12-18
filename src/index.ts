@@ -1,5 +1,6 @@
 import "dotenv/config";
 import { serve } from "@hono/node-server";
+import { createAuditService, deriveAuditKey } from "./audit.js";
 import { createApp } from "./app.js";
 import { configuredLogoutUris, loadConfig } from "./config.js";
 import { createDatabase } from "./database/client.js";
@@ -7,6 +8,7 @@ import { createEmailDomainService } from "./database/emailDomains.js";
 import { migrateDatabase } from "./database/migrate.js";
 import { assertNoLegacyBootstrapSecrets, seedConfiguration } from "./database/seed.js";
 import { createIdentityService } from "./identity.js";
+import { runMaintenance } from "./maintenance.js";
 import { createMicrosoftService } from "./microsoft.js";
 import { createKeyService } from "./oauth/keys.js";
 import { createLogoutService } from "./oauth/logout.js";
@@ -49,6 +51,10 @@ const identity = createIdentityService(
   config.bootstrapPermissionGrants,
 );
 const keys = await createKeyService(config, identity, db);
+const audit = createAuditService(db, {
+  key: deriveAuditKey(config.cookieKeys),
+  retentionDays: config.auditRetentionDays,
+});
 const sessions = createSessionService(db, {
   idleTimeoutMs: config.sessionIdleTimeoutMs,
   absoluteMaxMs: config.sessionAbsoluteMaxMs,
@@ -59,7 +65,20 @@ const internalUsers = createInternalUserService(db, emailDomains, {
   accessTokenRevocationGraceSeconds: config.accessTokenRevocationGraceSeconds,
 });
 const internalApplications = createInternalApplicationService(db, config.issuer, oauth.invalidateClient);
-const app = createApp(config, oauth, keys, sessions, identity, microsoft);
+const app = createApp(
+  config,
+  oauth,
+  keys,
+  sessions,
+  identity,
+  microsoft,
+  audit,
+  async () => {
+    await pool.query("select 1");
+    return true;
+  },
+  db,
+);
 const resourceAuthentication = createResourceAuthenticator(db, config.internalUserReadResources);
 const internalApp = createInternalApp({
   verifyResource: resourceAuthentication.verifyResource,
@@ -72,7 +91,8 @@ const internalApp = createInternalApp({
   audience: config.managementPortalAudience,
   scope: config.managementPortalScope,
   sessions: oauth,
-}, createLogoutService(db, keys));
+  stepUpMaxAgeSeconds: config.features.stepUp ? config.stepUpMaxAgeSeconds : undefined,
+}, createLogoutService(db, keys), audit);
 
 const server = serve({ fetch: app.fetch, port: config.port }, () => {
   console.log(`basis-auth listening on port ${config.port} for ${config.issuer} (pid ${process.pid})`);
@@ -96,6 +116,10 @@ function flushRevocations() {
 }
 const revocationTimer = setInterval(flushRevocations, 5000).unref();
 flushRevocations();
+const maintenanceTimer = setInterval(() => {
+  void runMaintenance(db, { auditRetentionDays: config.auditRetentionDays })
+    .catch(() => console.warn("Could not run database maintenance"));
+}, 60 * 60 * 1000).unref();
 
 async function reconcileConfiguredLogoutUris() {
   for (const resource of config.resources) {
@@ -113,6 +137,7 @@ async function reconcileConfiguredLogoutUris() {
 async function shutdown(signal: string) {
   console.log(`Received ${signal}; shutting down`);
   clearInterval(revocationTimer);
+  clearInterval(maintenanceTimer);
   await Promise.all([
     new Promise<void>((resolve) => server.close(() => resolve())),
     new Promise<void>((resolve) => internalServer.close(() => resolve())),

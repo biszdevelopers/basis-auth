@@ -48,6 +48,7 @@ const clientBaseSchema = z.object({
   name: z.string().min(1).optional(),
   clientSecret: z.string().min(16).optional(),
   redirectUris: z.array(redirectUriSchema).min(1),
+  postLogoutRedirectUris: z.array(redirectUriSchema).optional(),
   public: z.boolean().default(false),
   // OIDC identity and refresh-token scopes are public. This list controls
   // only resource-owned scopes.
@@ -57,6 +58,9 @@ const clientBaseSchema = z.object({
   permissions: permissionDefinitionsSchema.default({}),
   defaultPermissions: z.array(z.string().trim().min(1)).default([]),
   resources: z.array(z.string().min(1)).min(1, "Each client must use at least one resource"),
+  jwks: z.object({
+    keys: z.array(z.record(z.string(), z.unknown())).min(1).max(16),
+  }).optional(),
   requireConsent: z.boolean().default(true),
   filterMode: z.enum(["whitelist", "blacklist"]).nullable().default(null),
   filterContent: z.array(z.string().min(1).transform((value) => value.trim().toLowerCase())).default([]),

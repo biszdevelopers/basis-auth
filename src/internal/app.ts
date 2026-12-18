@@ -4,6 +4,7 @@ import { bodyLimit } from "hono/body-limit";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { backchannelLogoutUriSchema } from "../config.js";
+import type { AuditService } from "../audit.js";
 import type { KeyService } from "../oauth/keys.js";
 import type { createLogoutService } from "../oauth/logout.js";
 import type { OAuthService } from "../oauth/service.js";
@@ -21,6 +22,7 @@ type ManagementOptions = {
   audience: string;
   scope: string;
   sessions?: Pick<OAuthService, "listAuthorizationSessions" | "endAuthorizationSession">;
+  stepUpMaxAgeSeconds?: number;
 };
 
 type InternalEnvironment = { Variables: { resourceAudience: string; resourceSecret: string } };
@@ -43,6 +45,7 @@ export function createInternalApp(
   users: InternalUserService,
   management?: ManagementOptions,
   executeLogout?: ReturnType<typeof createLogoutService>,
+  audit?: AuditService,
 ) {
   const app = new Hono<InternalEnvironment>();
   const userWriteResources = new Set(authentication.userWriteResources);
@@ -62,6 +65,22 @@ export function createInternalApp(
     c.set("resourceSecret", secret);
     await next();
   });
+  if (audit) {
+    app.use("*", async (c, next) => {
+      await next();
+      try {
+        await audit.log({
+          actorType: "resource",
+          actorId: c.get("resourceAudience"),
+          action: `internal.${c.req.method} ${c.req.routePath || c.req.path}`,
+          outcome: c.res.status < 400 ? "success" : "failure",
+          metadata: { status: c.res.status },
+        });
+      } catch {
+        // Audit failures must not change the API response.
+      }
+    });
+  }
 
   const requireUserRead = async (c: Context<InternalEnvironment>) => {
     if (authentication.canReadUsers && !(await authentication.canReadUsers(c.get("resourceAudience")))) {
@@ -150,7 +169,7 @@ export function createInternalApp(
     });
   }
 
-  async function actor(c: Context<InternalEnvironment>): Promise<{ actor: ApplicationActor; jti: string }> {
+  async function actor(c: Context<InternalEnvironment>): Promise<{ actor: ApplicationActor; jti: string; authTime?: number }> {
     if (!management) throw new InternalApplicationError(404, "not_found", "Application management is unavailable");
     if (c.get("resourceAudience") !== management.audience) {
       throw new InternalApplicationError(403, "forbidden", "Portal resource credentials are required");
@@ -163,7 +182,7 @@ export function createInternalApp(
       if (claims.gty === "client_credentials" || claims.client_id !== management.clientId || !scopes.has(management.scope)) {
         throw new Error("actor token is not a portal user token");
       }
-      return { actor: { id: claims.sub, permissions: claims.permissions }, jti: claims.jti };
+      return { actor: { id: claims.sub, permissions: claims.permissions }, jti: claims.jti, authTime: claims.auth_time };
     } catch {
       throw new InternalApplicationError(403, "forbidden", "Invalid access token");
     }
@@ -172,6 +191,16 @@ export function createInternalApp(
   async function managed(c: Context<InternalEnvironment>, operation: (actor: ApplicationActor, actorJti: string) => Promise<unknown>) {
     try {
       const identity = await actor(c);
+      if (
+        management?.stepUpMaxAgeSeconds !== undefined &&
+        c.req.method !== "GET" &&
+        c.req.method !== "HEAD"
+      ) {
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        if (!identity.authTime || nowSeconds - identity.authTime > management.stepUpMaxAgeSeconds) {
+          throw new InternalApplicationError(403, "step_up_required", "Sign in again before performing this action");
+        }
+      }
       return c.json(await operation(identity.actor, identity.jti) as never);
     } catch (error) {
       if (error instanceof InternalApplicationError) return c.json({ error: error.code, message: error.message }, error.status);
@@ -229,6 +258,28 @@ export function createInternalApp(
   }
 
   if (management) {
+    if (audit) {
+      app.get("/internal/audit/events", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+        const beforeId = c.req.query("beforeId") ? Number(c.req.query("beforeId")) : undefined;
+        return audit.list({
+          limit: Number.isFinite(limit) ? limit : undefined,
+          beforeId: Number.isFinite(beforeId) ? beforeId : undefined,
+          action: c.req.query("action") || undefined,
+          actorId: c.req.query("actorId") || undefined,
+        });
+      }));
+      app.get("/internal/audit/verify", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+        return audit.verifyChain({ limit: Number.isFinite(limit) ? limit : undefined });
+      }));
+    }
     const roleSchema = z.enum(["role.ADMIN", "role.GENERAL"]);
     const oauthScope = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
     const upstreamScopeSchema = z.string().trim().regex(oauthScope, "Enter one valid upstream scope").nullable();

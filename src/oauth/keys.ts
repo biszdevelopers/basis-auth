@@ -26,6 +26,8 @@ const basisAuthAccessTokenClaimsSchema = accessTokenClaimsSchema
     aud: accessTokenClaimsSchema.shape.aud.optional(),
     permissions: z.array(z.string()),
     gty: z.enum(["authorization_code", "refresh_token", "client_credentials"]),
+    auth_time: z.number().int().nonnegative().optional(),
+    cnf: z.object({ jkt: z.string().min(1) }).optional(),
   });
 
 function toPublicJwk(jwk: JWK): JWK {
@@ -39,6 +41,8 @@ export type AccessTokenClaims = Pick<
   Pick<SchemaAccessTokenClaims, "permissions"> &
   Partial<Pick<SchemaAccessTokenClaims, "aud">> & {
     gty: "authorization_code" | "refresh_token" | "client_credentials";
+    auth_time?: number;
+    cnf?: { jkt: string };
   };
 
 type UserState = { id: string; disabled: boolean; tokensValidAfter: Date | null };
@@ -64,6 +68,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       jti?: string;
       lifetimeSeconds?: number;
       authenticatedAt?: Date;
+      dpopJkt?: string;
     },
     preloaded?: { user?: UserState; permissions?: string[] },
   ) {
@@ -78,6 +83,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       permissions,
       gty: input.grantType ?? "authorization_code",
       ...(input.authenticatedAt ? { auth_time: Math.floor(input.authenticatedAt.getTime() / 1000) } : {}),
+      ...(input.dpopJkt ? { cnf: { jkt: input.dpopJkt } } : {}),
     })
       .setProtectedHeader({ alg: "RS256", kid: activeJwk.kid, typ: "at+jwt" })
       .setIssuer(config.issuer)
@@ -96,6 +102,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
     scopes: string[];
     resource: string;
     lifetimeSeconds?: number;
+    dpopJkt?: string;
   }) {
     const issuedAt = Math.floor(Date.now() / 1000);
     return new SignJWT({
@@ -103,6 +110,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       scope: input.scopes.join(" "),
       permissions: [],
       gty: "client_credentials",
+      ...(input.dpopJkt ? { cnf: { jkt: input.dpopJkt } } : {}),
     })
       .setProtectedHeader({ alg: "RS256", kid: activeJwk.kid, typ: "at+jwt" })
       .setIssuer(config.issuer)
@@ -170,6 +178,16 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       .sign(signingKey);
   }
 
+  async function verifyIdTokenHint(token: string) {
+    const { payload } = await jwtVerify(token, verifier, {
+      algorithms: ["RS256"],
+      issuer: config.issuer,
+      typ: "JWT",
+      clockTolerance: 10 * 365 * 24 * 60 * 60,
+    });
+    return payload;
+  }
+
   async function readAccessToken(token: string, audience?: string) {
     const { payload } = await jwtVerify(token, verifier, {
       algorithms: ["RS256"],
@@ -211,7 +229,10 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
     return claims;
   }
 
-  return { publicJwks, issueAccessToken, issueApplicationAccessToken, issueIdToken, issueLogoutToken, issueAccessTokenRevocation, readAccessToken, verifyAccessToken };
+  return {
+    publicJwks, issueAccessToken, issueApplicationAccessToken, issueIdToken, issueLogoutToken,
+    issueAccessTokenRevocation, readAccessToken, verifyAccessToken, verifyIdTokenHint,
+  };
 }
 
 export type KeyService = Awaited<ReturnType<typeof createKeyService>>;

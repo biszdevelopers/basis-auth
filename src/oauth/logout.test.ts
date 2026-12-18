@@ -8,6 +8,7 @@ import type { InternalUserService } from "../internal/users.js";
 import { createKeyService } from "./keys.js";
 import { createLogoutService } from "./logout.js";
 import { safeFetch } from "../security/outbound.js";
+import type { WebhookEvent } from "./webhook-outbox.js";
 
 vi.mock("../security/outbound.js", async (importOriginal) => {
   const actual = await importOriginal<typeof import("../security/outbound.js")>();
@@ -33,7 +34,8 @@ function logoutApp(resources: { uris: string[] }[], issueLogoutToken = vi.fn().m
   } as unknown as Database;
   const users = { findUser: vi.fn().mockResolvedValue({ id: userId }) } as unknown as InternalUserService;
   const outbox = {
-    dispatch: vi.fn(async (event: { userId: string; audience: string; jti: string }, uris: string[]) => {
+    dispatch: vi.fn(async (event: WebhookEvent, uris: readonly string[]) => {
+      if (event.type !== "logout") throw new Error("Unexpected event");
       const token = await (issueLogoutToken as (userId: string, audience: string, jti?: string) => Promise<string>)(
         event.userId,
         event.audience,
