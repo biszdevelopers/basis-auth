@@ -33,6 +33,7 @@ import type { Database } from "./database/client.js";
 import type { AuditService } from "./audit.js";
 import { createPasskeyRoutes } from "./auth/routes.js";
 import { createAccountRoutes } from "./auth/account-routes.js";
+import { createFederationRoutes, federationProviderAvailableForClient } from "./auth/federation.js";
 import { metrics, metricsMiddleware } from "./observability.js";
 import { pkceChallenge, randomToken } from "./oauth/crypto.js";
 import { isRasterContentType } from "./security/images.js";
@@ -785,6 +786,19 @@ export function createApp(
     const bridgeToken = getCookie(c, INTERACTION_COOKIE);
     if (!bridgeToken) throw new OAuthError("invalid_request", "Interaction cookie is missing");
     const request = await oauth.getAuthorization(bridgeToken);
+    let federationProviders: { id: string; name: string }[] = [];
+    if (features.federation && (config.federationProviders?.length ?? 0) > 0) {
+      try {
+        const client = await oauth.clientById(request.clientId);
+        if (client) {
+          federationProviders = config.federationProviders!
+            .filter((provider) => federationProviderAvailableForClient(provider, client.organizations))
+            .map((provider) => ({ id: provider.id, name: provider.name }));
+        }
+      } catch {
+        federationProviders = [];
+      }
+    }
     return c.json({
       uid: request.id,
       prompt: request.userId ? "consent" : "login",
@@ -798,6 +812,7 @@ export function createApp(
       recoveryCodesEnabled: features.recoveryCodes,
       accountCenterEnabled: features.accountCenter,
       loginHint: request.loginHint,
+      federationProviders,
     });
   });
 
@@ -1137,9 +1152,16 @@ export function createApp(
   app.get("/oauth/logout", logout);
   app.post("/oauth/logout", logout);
 
-  if ((features.passkeys || features.recoveryCodes || features.accountCenter) && db) {
+  if ((features.passkeys || features.recoveryCodes || features.accountCenter || features.federation) && db) {
     const passkeyRoutes = createPasskeyRoutes({
       config: { ...config, features },
+      db,
+      oauth,
+      identity,
+      sessions,
+    });
+    const federationRoutes = createFederationRoutes({
+      config: { ...config, features, federationProviders: config.federationProviders ?? [] },
       db,
       oauth,
       identity,
@@ -1158,6 +1180,8 @@ export function createApp(
     app.use("/oauth/passkey/*", authBodyLimit, rateLimit(limiter, limitKey("passkey")));
     app.use("/oauth/recovery/*", authBodyLimit, rateLimit(limiter, limitKey("recovery")));
     app.use("/oauth/preprovision/*", authBodyLimit, rateLimit(limiter, limitKey("preprovision")));
+    app.use("/oauth/federation/*", rateLimit(limiter, limitKey("federation")));
+    app.use("/oauth/callback/federation/*", rateLimit(limiter, limitKey("federation-callback")));
     app.use("/account/*", authBodyLimit, rateLimit(limiter, limitKey("account")));
     app.use("/account/*", async (c, next) => {
       c.header("Cache-Control", "no-store");
@@ -1166,6 +1190,8 @@ export function createApp(
     app.use("/oauth/passkey/*", auditFeature("auth.passkey"));
     app.use("/oauth/recovery/*", auditFeature("auth.recovery"));
     app.use("/oauth/preprovision/*", auditFeature("auth.preprovision"));
+    app.use("/oauth/federation/*", auditFeature("auth.federation"));
+    app.use("/oauth/callback/federation/*", auditFeature("auth.federation.callback"));
     app.use("/account/*", auditFeature("account.security"));
     if (features.stepUp) {
       app.use("/account/*", async (c, next) => {
@@ -1183,6 +1209,7 @@ export function createApp(
       });
     }
     app.route("/", passkeyRoutes);
+    app.route("/", federationRoutes);
     app.route("/", createAccountRoutes({ config: { ...config, features }, db, identity, sessions }));
     if (features.accountCenter || features.passkeys || features.recoveryCodes) {
       app.get("/account", async (c) => {

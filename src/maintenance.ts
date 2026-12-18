@@ -8,6 +8,7 @@ import {
   authorizationSessions,
   authSessions,
   backchannelVerifications,
+  federationAuthRequests,
   oauthReplayKeys,
   preprovisionedEnrollments,
   pushedAuthorizationRequests,
@@ -57,6 +58,7 @@ export async function runMaintenance(db: Database, options: MaintenanceOptions =
       ),
     )).returning({ id: webhookDeliveries.id }),
     db.delete(auditEvents).where(lte(auditEvents.createdAt, auditCutoff)).returning({ id: auditEvents.id }),
+    db.delete(federationAuthRequests).where(lte(federationAuthRequests.expiresAt, now)).returning({ id: federationAuthRequests.state }),
   ]);
 
   return {
@@ -73,5 +75,6 @@ export async function runMaintenance(db: Database, options: MaintenanceOptions =
     authorizationSessions: results[10]!.length,
     webhookDeliveries: results[11]!.length,
     auditEvents: results[12]!.length,
+    federationAuthRequests: results[13]!.length,
   };
 }

@@ -12,6 +12,7 @@ import {
   Copy,
   KeyRound,
   LifeBuoy,
+  Link2,
   LogOut,
   Monitor,
   Plus,
@@ -53,6 +54,25 @@ interface Consent {
   updatedAt: string;
 }
 
+interface LinkedIdentity {
+  id: string;
+  providerId: string;
+  email: string;
+  createdAt: string;
+  lastUsedAt?: string | null;
+}
+
+interface FederationProvider {
+  id: string;
+  name: string;
+  linked: boolean;
+}
+
+interface FederationSummary {
+  linkedIdentities?: LinkedIdentity[];
+  providers?: FederationProvider[];
+}
+
 interface AccountSummary {
   user: {
     id: string;
@@ -69,6 +89,7 @@ interface AccountSummary {
   recoveryCodesRemaining: number;
   sessions: SessionEntry[];
   consents: Consent[];
+  federation?: FederationSummary;
 }
 
 class ApiError extends Error {
@@ -133,6 +154,41 @@ function isConsent(value: unknown): value is Consent {
   );
 }
 
+function isLinkedIdentity(value: unknown): value is LinkedIdentity {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    typeof value.providerId === "string" &&
+    typeof value.email === "string" &&
+    typeof value.createdAt === "string" &&
+    isOptionalNullableString(value.lastUsedAt)
+  );
+}
+
+function isFederationProvider(value: unknown): value is FederationProvider {
+  if (!isRecord(value)) return false;
+  return (
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    typeof value.linked === "boolean"
+  );
+}
+
+function isOptionalArrayOf<T>(
+  value: unknown,
+  guard: (item: unknown) => item is T,
+): value is T[] | undefined {
+  return value === undefined || (Array.isArray(value) && value.every(guard));
+}
+
+function isFederationSummary(value: unknown): value is FederationSummary {
+  if (!isRecord(value)) return false;
+  return (
+    isOptionalArrayOf(value.linkedIdentities, isLinkedIdentity) &&
+    isOptionalArrayOf(value.providers, isFederationProvider)
+  );
+}
+
 function isAccountSummary(value: unknown): value is AccountSummary {
   if (!isRecord(value) || !isRecord(value.user) || !isRecord(value.enabled)) return false;
   const { user, enabled } = value;
@@ -150,7 +206,8 @@ function isAccountSummary(value: unknown): value is AccountSummary {
     Array.isArray(value.sessions) &&
     value.sessions.every(isSession) &&
     Array.isArray(value.consents) &&
-    value.consents.every(isConsent)
+    value.consents.every(isConsent) &&
+    (value.federation === undefined || isFederationSummary(value.federation))
   );
 }
 
@@ -236,6 +293,32 @@ function friendlyMessage(code: string, fallback: string): string {
       return "Too many attempts. Wait a moment and try again.";
     default:
       return fallback;
+  }
+}
+
+function isSafeRedirectUrl(value: string): boolean {
+  try {
+    const url = new URL(value);
+    return (
+      (url.protocol === "http:" || url.protocol === "https:") &&
+      !url.username &&
+      !url.password
+    );
+  } catch {
+    return false;
+  }
+}
+
+function federationLinkErrorMessage(code: string): string {
+  switch (code) {
+    case "access_denied":
+      return "Sign-in provider linking was cancelled or denied.";
+    case "invalid_request":
+      return "The sign-in provider request was invalid or expired. Please try again.";
+    case "server_error":
+      return "The sign-in provider couldn't complete linking. Please try again.";
+    default:
+      return "Couldn't link that sign-in provider. Please try again.";
   }
 }
 
@@ -337,6 +420,29 @@ export function AccountCenter() {
   const [copying, setCopying] = useState(false);
 
   useEffect(() => {
+    try {
+      const params = new URLSearchParams(window.location.search);
+      const errorCode = params.get("error")?.trim();
+      const linkedProviderId = params.get("linked")?.trim();
+      if (!errorCode && !linkedProviderId) return;
+      if (errorCode) {
+        setActionError(federationLinkErrorMessage(errorCode));
+      } else {
+        setNotice("Sign-in provider linked.");
+      }
+      params.delete("error");
+      params.delete("linked");
+      const query = params.toString();
+      const nextUrl = `${window.location.pathname}${query ? `?${query}` : ""}${window.location.hash}`;
+      if (typeof window.history?.replaceState === "function") {
+        window.history.replaceState(window.history.state, "", nextUrl);
+      }
+    } catch {
+      // Ignore URL parsing or history failures; the notice is optional.
+    }
+  }, []);
+
+  useEffect(() => {
     let active = true;
     setLoadState("loading");
     setLoadError(undefined);
@@ -402,6 +508,10 @@ export function AccountCenter() {
         }
         if (error.status === 403 && error.code === "step_up_required") {
           setStepUpRequired(true);
+          return false;
+        }
+        if (error.status === 409 && error.code === "cannot_unlink_primary") {
+          setActionError(error.description?.trim() || fallback);
           return false;
         }
         setActionError(friendlyMessage(error.code, fallback));
@@ -517,6 +627,41 @@ export function AccountCenter() {
     );
   };
 
+  const linkProvider = (providerId: string) => {
+    void runAction(
+      `federation-link:${providerId}`,
+      "Couldn't start linking that sign-in provider. Please try again.",
+      async () => {
+        const body = await request<unknown>(
+          `/account/linked-identities/${encodeURIComponent(providerId)}/start`,
+          { method: "POST" },
+        );
+        const redirectTo = isRecord(body) ? body.redirectTo : undefined;
+        if (typeof redirectTo !== "string" || !isSafeRedirectUrl(redirectTo)) {
+          throw new ApiError(200, "invalid_response");
+        }
+        window.location.assign(redirectTo);
+      },
+    );
+  };
+
+  const unlinkIdentity = (identityId: string, providerName: string) => {
+    void runAction(
+      `federation-unlink:${identityId}`,
+      "Couldn't unlink that sign-in provider. Please try again.",
+      async () => {
+        await mutate(`/account/linked-identities/${encodeURIComponent(identityId)}`, {
+          method: "DELETE",
+        });
+        await refreshSummary();
+        setNotice(`${providerName} unlinked.`);
+      },
+    );
+  };
+
+  const federationProviders = summary?.federation?.providers ?? [];
+  const linkedIdentities = summary?.federation?.linkedIdentities ?? [];
+  const showFederation = federationProviders.length > 0 || linkedIdentities.length > 0;
   const isBusy = busy !== null;
 
   return (
@@ -670,7 +815,8 @@ export function AccountCenter() {
           {!summary.enabled.passkeys &&
           !summary.enabled.recoveryCodes &&
           summary.sessions.length === 0 &&
-          summary.consents.length === 0 ? (
+          summary.consents.length === 0 &&
+          !showFederation ? (
             <Card>
               <CardContent className="flex items-start gap-3">
                 <ShieldCheck className="mt-0.5 size-5 shrink-0 text-primary" aria-hidden="true" />
@@ -1082,6 +1228,125 @@ export function AccountCenter() {
                   )}
                 </CardContent>
               </Card>
+
+              {showFederation && (
+                <Card aria-labelledby="federation-heading">
+                  <CardHeader>
+                    <CardHeading id="federation-heading" icon={<Link2 className="size-4" />}>
+                      Linked sign-in providers
+                    </CardHeading>
+                    <CardDescription>
+                      Link an existing sign-in provider to your account or unlink providers you no
+                      longer use.
+                    </CardDescription>
+                  </CardHeader>
+                  <CardContent className="flex flex-col gap-4">
+                    {federationProviders.length > 0 && (
+                      <div className="flex flex-col gap-2">
+                        <h3 className="text-sm font-medium">Available providers</h3>
+                        <ul
+                          aria-label="Available sign-in providers"
+                          className="divide-y divide-border rounded-xl border border-border"
+                        >
+                          {federationProviders.map((provider) => {
+                            const linking = busy === `federation-link:${provider.id}`;
+                            return (
+                              <li
+                                key={provider.id}
+                                className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between"
+                              >
+                                <p className="break-words font-medium">{provider.name}</p>
+                                {provider.linked ? (
+                                  <Badge variant="secondary" className="self-start sm:self-auto">
+                                    Linked
+                                  </Badge>
+                                ) : (
+                                  <Button
+                                    type="button"
+                                    variant="outline"
+                                    size="sm"
+                                    className="self-start sm:self-auto"
+                                    disabled={isBusy}
+                                    aria-label={`Link ${provider.name}`}
+                                    onClick={() => linkProvider(provider.id)}
+                                  >
+                                    {linking ? (
+                                      <Spinner />
+                                    ) : (
+                                      <Plus aria-hidden="true" />
+                                    )}
+                                    Link {provider.name}
+                                  </Button>
+                                )}
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    )}
+
+                    {linkedIdentities.length > 0 ? (
+                      <div className="flex flex-col gap-2">
+                        <h3 className="text-sm font-medium">Linked identities</h3>
+                        <ul
+                          aria-label="Linked identities"
+                          className="divide-y divide-border rounded-xl border border-border"
+                        >
+                          {linkedIdentities.map((identity) => {
+                            const providerName =
+                              federationProviders.find(
+                                (provider) => provider.id === identity.providerId,
+                              )?.name ?? identity.providerId;
+                            const unlinking = busy === `federation-unlink:${identity.id}`;
+                            return (
+                              <li
+                                key={identity.id}
+                                className="flex flex-col gap-3 p-4 sm:flex-row sm:items-start sm:justify-between"
+                              >
+                                <div className="min-w-0 flex-1">
+                                  <p className="break-words font-medium">{providerName}</p>
+                                  <p className="break-all text-sm text-muted-foreground">
+                                    {identity.email}
+                                  </p>
+                                  <p className="mt-1 text-xs text-muted-foreground">
+                                    Linked{" "}
+                                    <time dateTime={identity.createdAt}>
+                                      {formatDateTime(identity.createdAt)}
+                                    </time>
+                                    {" · "}
+                                    Last used{" "}
+                                    {identity.lastUsedAt ? (
+                                      <time dateTime={identity.lastUsedAt}>
+                                        {formatDateTime(identity.lastUsedAt)}
+                                      </time>
+                                    ) : (
+                                      "Never"
+                                    )}
+                                  </p>
+                                </div>
+                                <Button
+                                  type="button"
+                                  variant="outline"
+                                  size="sm"
+                                  className="shrink-0 self-start text-destructive hover:text-destructive"
+                                  disabled={isBusy}
+                                  aria-label={`Unlink ${providerName}`}
+                                  onClick={() => unlinkIdentity(identity.id, providerName)}
+                                >
+                                  {unlinking ? <Spinner /> : <Trash2 aria-hidden="true" />}
+                                  Unlink
+                                </Button>
+                              </li>
+                            );
+                          })}
+                        </ul>
+                      </div>
+                    ) : (
+                      <p className="text-sm text-muted-foreground">No linked identities.</p>
+                    )}
+                  </CardContent>
+                </Card>
+              )}
             </>
           )}
         </div>

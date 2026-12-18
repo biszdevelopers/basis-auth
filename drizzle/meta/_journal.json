@@ -232,6 +232,13 @@
       "when": 1797590244722,
       "tag": "0032_yummy_steel_serpent",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "7",
+      "when": 1797593810606,
+      "tag": "0033_burly_mulholland_black",
+      "breakpoints": true
     }
   ]
 }

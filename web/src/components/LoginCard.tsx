@@ -48,6 +48,7 @@ export interface AuthorizeSession {
       recoveryCodesEnabled?: boolean,
       accountCenterEnabled?: boolean,
       loginHint?: string | null;
+      federationProviders?: { id: string; name: string }[];
 };
 
 function showAcceptedLoginTypes() {
@@ -285,6 +286,13 @@ export function LoginCard({
                             Sign in with a passkey</> : <Spinner></Spinner>}
                         </Button>
                         )}
+                        {stat.login?.federationProviders?.map((provider) => (
+                        <Button key={provider.id} variant="outline" className="gap-2" disabled={Boolean(hold)} onClick={() => {
+                            window.location.assign(`/oauth/federation/${encodeURIComponent(provider.id)}/start`);
+                        }}>
+                            Sign in with {provider.name}
+                        </Button>
+                        ))}
                         {stat.login?.accountCenterEnabled && (
                         <a href="/account" className="text-xs text-primary hover:underline">Manage passkeys and account security</a>
                         )}

@@ -508,3 +508,38 @@ export const oauthReplayKeys = pgTable(
   },
   (table) => [index("oauth_replay_keys_expires_at_idx").on(table.expiresAt)],
 );
+
+export const federatedIdentities = pgTable(
+  "federated_identities",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    providerId: text("provider_id").notNull(),
+    issuer: text("issuer").notNull(),
+    subject: text("subject").notNull(),
+    email: text("email").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("federated_identities_provider_subject_unique").on(table.providerId, table.issuer, table.subject),
+    index("federated_identities_user_idx").on(table.userId),
+  ],
+);
+
+export const federationAuthRequests = pgTable(
+  "federation_auth_requests",
+  {
+    state: text("state").primaryKey(),
+    providerId: text("provider_id").notNull(),
+    purpose: text("purpose").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    authorizationRequestId: uuid("authorization_request_id").references(() => authorizationRequests.id, { onDelete: "cascade" }),
+    codeVerifier: text("code_verifier").notNull(),
+    nonce: text("nonce").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("federation_auth_requests_expires_at_idx").on(table.expiresAt)],
+);

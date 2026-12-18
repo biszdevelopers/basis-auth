@@ -55,6 +55,7 @@ afterEach(() => {
   cleanup();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/");
 });
 
 it("shows the sign-in required state when the summary returns 401", async () => {
@@ -278,4 +279,155 @@ it("shows the profile and a helpful message when no security features are enable
   expect(screen.getByText("person@example.test")).toBeInTheDocument();
   expect(screen.getByText("No additional security options are enabled")).toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "Sessions" })).not.toBeInTheDocument();
+});
+
+it("starts linking a provider and redirects to the returned authorization URL", async () => {
+  const summary = {
+    ...baseSummary(),
+    federation: {
+      linkedIdentities: [],
+      providers: [{ id: "okta", name: "Okta", linked: false }],
+    },
+  };
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(jsonResponse(summary))
+    .mockResolvedValueOnce(
+      jsonResponse({ redirectTo: "https://idp.example.test/authorize?state=abc" }),
+    );
+  vi.stubGlobal("fetch", fetchMock);
+  const originalLocation = window.location;
+  const assignMock = vi.fn();
+  Object.defineProperty(window, "location", {
+    configurable: true,
+    value: { assign: assignMock, search: "", pathname: "/", hash: "" },
+  });
+
+  try {
+    render(<AccountCenter />);
+
+    fireEvent.click(await screen.findByRole("button", { name: "Link Okta" }));
+
+    await waitFor(() =>
+      expect(fetchMock.mock.calls[1]).toEqual([
+        "/account/linked-identities/okta/start",
+        {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { Accept: "application/json" },
+        },
+      ]),
+    );
+    await waitFor(() =>
+      expect(assignMock).toHaveBeenCalledWith("https://idp.example.test/authorize?state=abc"),
+    );
+  } finally {
+    Object.defineProperty(window, "location", { configurable: true, value: originalLocation });
+  }
+});
+
+it("unlinks a linked identity and refreshes the summary", async () => {
+  const summary = {
+    ...baseSummary(),
+    federation: {
+      providers: [{ id: "okta", name: "Okta", linked: true }],
+      linkedIdentities: [
+        {
+          id: "identity-1",
+          providerId: "okta",
+          email: "alice@example.test",
+          createdAt: "2026-01-01T10:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+    },
+  };
+  const updated = {
+    ...summary,
+    federation: {
+      providers: [{ id: "okta", name: "Okta", linked: false }],
+      linkedIdentities: [],
+    },
+  };
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(jsonResponse(summary))
+    .mockResolvedValueOnce(jsonResponse({ ok: true }))
+    .mockResolvedValueOnce(jsonResponse(updated));
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<AccountCenter />);
+
+  expect(await screen.findByText("alice@example.test")).toBeInTheDocument();
+  fireEvent.click(screen.getByRole("button", { name: "Unlink Okta" }));
+
+  await waitFor(() =>
+    expect(fetchMock.mock.calls[1]).toEqual([
+      "/account/linked-identities/identity-1",
+      {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      },
+    ]),
+  );
+  expect(fetchMock.mock.calls[2][0]).toBe("/account/summary");
+  expect(await screen.findByText("No linked identities.")).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Link Okta" })).toBeInTheDocument();
+  expect(screen.getByText("Okta unlinked.")).toBeInTheDocument();
+});
+
+it("shows a one-time linked notice and preserves the primary-unlink error description", async () => {
+  window.history.replaceState(null, "", "/account?linked=okta&tab=security");
+  const summary = {
+    ...baseSummary(),
+    federation: {
+      providers: [{ id: "okta", name: "Okta", linked: true }],
+      linkedIdentities: [
+        {
+          id: "identity-primary",
+          providerId: "okta",
+          email: "primary@example.test",
+          createdAt: "2026-01-01T10:00:00.000Z",
+          lastUsedAt: null,
+        },
+      ],
+    },
+  };
+  const fetchMock = vi
+    .fn()
+    .mockResolvedValueOnce(jsonResponse(summary))
+    .mockResolvedValueOnce(
+      jsonResponse(
+        {
+          error: "cannot_unlink_primary",
+          error_description: "This federated provider is your primary sign-in method",
+        },
+        409,
+      ),
+    );
+  vi.stubGlobal("fetch", fetchMock);
+
+  render(<AccountCenter />);
+
+  expect(await screen.findByText("Sign-in provider linked.")).toBeInTheDocument();
+  await waitFor(() => expect(window.location.search).toBe("?tab=security"));
+  expect(window.location.pathname).toBe("/account");
+
+  fireEvent.click(screen.getByRole("button", { name: "Unlink Okta" }));
+
+  await waitFor(() =>
+    expect(fetchMock.mock.calls[1]).toEqual([
+      "/account/linked-identities/identity-primary",
+      {
+        method: "DELETE",
+        credentials: "same-origin",
+        headers: { Accept: "application/json" },
+      },
+    ]),
+  );
+  expect(
+    await screen.findByText("This federated provider is your primary sign-in method"),
+  ).toBeInTheDocument();
+  expect(screen.queryByText("Sign-in provider linked.")).not.toBeInTheDocument();
 });

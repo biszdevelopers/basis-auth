@@ -134,6 +134,19 @@ export const resourceSchema = z.object({
   backchannelLogoutUri: backchannelLogoutUriSchema.nullable().optional(),
 });
 
+export const federationProviderSchema = z.object({
+  id: z.string().trim().regex(/^[a-z0-9][a-z0-9-]{1,39}$/, "Provider IDs must be lowercase letters, digits, or hyphens"),
+  name: z.string().trim().min(1).max(80),
+  issuer: z.url(),
+  clientId: z.string().min(1),
+  clientSecret: z.string().min(16),
+  scopes: z.string().trim().min(1).default("openid profile email"),
+  organizationIds: z.array(z.uuid()).min(1).optional(),
+  autoProvision: z.boolean().default(false),
+});
+
+export type FederationProvider = z.infer<typeof federationProviderSchema>;
+
 const bootstrapGrantSchema = z.object({
   email: z.email().transform((email) => email.toLowerCase()),
   applicationId: z.string().min(1),
@@ -189,6 +202,7 @@ const environmentSchema = z.object({
   OIDC_JWKS_FILE: z.string().optional(),
   OIDC_CLIENTS_JSON: optionalJsonArray,
   OIDC_RESOURCES_JSON: optionalJsonArray,
+  FEDERATION_PROVIDERS_JSON: optionalJsonArray,
   BOOTSTRAP_PERMISSION_GRANTS_JSON: optionalJsonArray,
   MICROSOFT_ISSUER: z.url().optional(),
   MICROSOFT_CLIENT_ID: z.string().min(1).optional(),
@@ -297,6 +311,7 @@ export interface AppConfig {
   clients: ClientSeed[];
   resources: ResourceSeed[];
   bootstrapPermissionGrants: BootstrapPermissionGrant[];
+  federationProviders: FederationProvider[];
   microsoft?: {
     issuer: string;
     clientId: string;
@@ -449,6 +464,26 @@ export async function loadConfig(source: NodeJS.ProcessEnv = process.env): Promi
     }
   }
 
+  const federationProviders = parseJson(
+    "FEDERATION_PROVIDERS_JSON",
+    env.FEDERATION_PROVIDERS_JSON,
+    z.array(federationProviderSchema),
+  );
+  if (new Set(federationProviders.map((provider) => provider.id)).size !== federationProviders.length) {
+    throw new Error("FEDERATION_PROVIDERS_JSON must use unique provider IDs");
+  }
+  for (const provider of federationProviders) {
+    const providerIssuer = new URL(provider.issuer);
+    if (env.NODE_ENV === "production" && providerIssuer.protocol !== "https:") {
+      throw new Error(`Federation provider ${provider.id} must use an HTTPS issuer in production`);
+    }
+    if (!provider.scopes.split(/\s+/).includes("openid")) {
+      throw new Error(`Federation provider ${provider.id} must request the openid scope`);
+    }
+    if (env.NODE_ENV === "production" && weakSecretPattern.test(provider.clientSecret)) {
+      throw new Error(`Federation provider ${provider.id} uses a placeholder client secret`);
+    }
+  }
   const cookieKeys = env.OIDC_COOKIE_KEYS.split(",").map((value) => value.trim());
   if (cookieKeys.some((key) => key.length < 32)) {
     throw new Error("Every OIDC cookie key must be at least 32 characters");
@@ -516,6 +551,7 @@ export async function loadConfig(source: NodeJS.ProcessEnv = process.env): Promi
       env.BOOTSTRAP_PERMISSION_GRANTS_JSON,
       z.array(bootstrapGrantSchema),
     ),
+    federationProviders,
     microsoft: hasAllMicrosoftConfig
       ? {
           issuer: env.MICROSOFT_ISSUER!,

@@ -7,6 +7,7 @@ import {
   authSessions,
   authorizationConsents,
   authorizationSessions,
+  federatedIdentities,
   oidcClients,
   passkeyCredentials,
   recoveryCodes,
@@ -18,6 +19,7 @@ import type { SessionService } from "../oauth/sessions.js";
 import { SSO_COOKIE } from "./routes.js";
 import { ssoCookieOptions } from "./passkeys.js";
 import { hasSameOrigin } from "../security/origin.js";
+import { federationProviderAvailableForClient } from "./federation.js";
 
 export interface AccountRouteDeps {
   config: AppConfig;
@@ -90,6 +92,17 @@ export function createAccountRoutes(deps: AccountRouteDeps) {
         .innerJoin(oidcClients, eq(authorizationConsents.clientId, oidcClients.clientId))
         .where(eq(authorizationConsents.userId, user.id)),
     ]);
+    const organization = await identity.organizationForUser(user.id);
+    const linkedIdentities = config.features.federation
+      ? await db.select({
+          id: federatedIdentities.id,
+          providerId: federatedIdentities.providerId,
+          email: federatedIdentities.email,
+          createdAt: federatedIdentities.createdAt,
+          lastUsedAt: federatedIdentities.lastUsedAt,
+        }).from(federatedIdentities).where(eq(federatedIdentities.userId, user.id))
+      : [];
+    const linkedProviderIds = new Set(linkedIdentities.map((entry) => entry.providerId));
     return c.json({
       user: {
         id: user.id,
@@ -101,6 +114,7 @@ export function createAccountRoutes(deps: AccountRouteDeps) {
         passkeys: config.features.passkeys,
         recoveryCodes: config.features.recoveryCodes,
         stepUp: config.features.stepUp,
+        federation: config.features.federation,
       },
       passkeys,
       recoveryCodesRemaining: recovery.length,
@@ -115,6 +129,18 @@ export function createAccountRoutes(deps: AccountRouteDeps) {
           updatedAt: entry.updatedAt,
         };
       }),
+      federation: {
+        linkedIdentities,
+        providers: config.features.federation
+          ? (config.federationProviders ?? [])
+              .filter((provider) => !organization || federationProviderAvailableForClient(provider, [organization]))
+              .map((provider) => ({
+                id: provider.id,
+                name: provider.name,
+                linked: linkedProviderIds.has(provider.id),
+              }))
+          : [],
+      },
     });
   });
 
