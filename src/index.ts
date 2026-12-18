@@ -96,6 +96,8 @@ const internalApp = createInternalApp({
   scope: config.managementPortalScope,
   sessions: oauth,
   stepUpMaxAgeSeconds: config.features.stepUp ? config.stepUpMaxAgeSeconds : undefined,
+  permissionsForActor: (userId) => identity.permissionsFor(userId, config.managementPortalClientId),
+  preprovisioningEnabled: config.features.preprovisioning,
   outbox: webhookOutbox,
 }, createLogoutService(db, keys, { outbox: webhookOutbox }), audit);
 

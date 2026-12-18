@@ -14,6 +14,7 @@ import type { AppConfig } from "../config.js";
 import type { Database } from "../database/client.js";
 import {
   passkeyCredentials,
+  preprovisionedEnrollments,
   recoveryCodes,
   webauthnChallenges,
 } from "../database/schema.js";
@@ -76,6 +77,16 @@ const recoveryLoginSchema = z.object({
   code: z.string().min(1),
 });
 
+const preprovisionTokenSchema = z.object({
+  token: z.string().min(32).max(256),
+});
+
+const preprovisionEnrollSchema = z.object({
+  token: z.string().min(32).max(256),
+  response: registrationResponseSchema,
+  nickname: z.unknown().optional(),
+});
+
 export interface PasskeyRouteDeps {
   config: AppConfig;
   db: Database;
@@ -112,6 +123,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
 
   const passkeysEnabled = config.features.passkeys;
   const recoveryCodesEnabled = config.features.recoveryCodes;
+  const preprovisioningEnabled = config.features.preprovisioning && passkeysEnabled;
 
   const requireFeature = (enabled: boolean): MiddlewareHandler => async (c, next) => {
     if (!enabled) return c.json({ error: "not_found" }, 404);
@@ -144,7 +156,7 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
 
   async function consumeChallenge(input: {
     bindingHash: string;
-    purpose: "login" | "register";
+    purpose: "login" | "register" | "preprovision";
     authorizationRequestId?: string;
     userId?: string;
   }) {
@@ -492,6 +504,97 @@ export function createPasskeyRoutes(deps: PasskeyRouteDeps) {
     setCookie(c, SSO_COOKIE, sessionToken, ssoCookieOptions(config));
     await oauth.attachUser(authRequest.id, user.id, new Date());
     return c.json({ ok: true, requiresPasskeyEnrollment: true });
+  });
+
+  app.post("/oauth/preprovision/options", requireFeature(preprovisioningEnabled), async (c) => {
+    const parsed = preprovisionTokenSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return c.json({ error: "invalid_token" }, 400);
+    const tokenHash = hashToken(parsed.data.token);
+    const [enrollment] = await db.select().from(preprovisionedEnrollments).where(and(
+      eq(preprovisionedEnrollments.tokenHash, tokenHash),
+      isNull(preprovisionedEnrollments.consumedAt),
+      gt(preprovisionedEnrollments.expiresAt, new Date()),
+    )).limit(1);
+    if (!enrollment) return c.json({ error: "invalid_token" }, 400);
+    const user = await identity.findUser(enrollment.userId);
+    if (!user || user.disabled) return c.json({ error: "invalid_token" }, 400);
+    const options = await generateRegistrationOptions({
+      rpName: "Basis Auth",
+      rpID,
+      userName: user.email,
+      userID: new TextEncoder().encode(user.id),
+      authenticatorSelection: { residentKey: "preferred", userVerification: "required" },
+      attestationType: "none",
+      timeout: 60000,
+    });
+    await db.insert(webauthnChallenges).values({
+      id: crypto.randomUUID(),
+      challenge: options.challenge,
+      purpose: "preprovision",
+      userId: user.id,
+      bindingHash: tokenHash,
+      expiresAt: new Date(Date.now() + CHALLENGE_TTL_MS),
+    });
+    return c.json(options);
+  });
+
+  app.post("/oauth/preprovision/enroll", requireFeature(preprovisioningEnabled), async (c) => {
+    const parsed = preprovisionEnrollSchema.safeParse(await parseJsonBody(c));
+    if (!parsed.success) return c.json({ error: "invalid_request" }, 400);
+    const tokenHash = hashToken(parsed.data.token);
+    const [enrollment] = await db.select().from(preprovisionedEnrollments).where(and(
+      eq(preprovisionedEnrollments.tokenHash, tokenHash),
+      isNull(preprovisionedEnrollments.consumedAt),
+      gt(preprovisionedEnrollments.expiresAt, new Date()),
+    )).limit(1);
+    if (!enrollment) return c.json({ error: "invalid_token" }, 400);
+    const challenge = await consumeChallenge({
+      bindingHash: tokenHash,
+      purpose: "preprovision",
+      userId: enrollment.userId,
+    });
+    if (!challenge) return c.json({ error: "invalid_token" }, 400);
+    let verification: Awaited<ReturnType<typeof verifyRegistrationResponse>>;
+    try {
+      verification = await verifyRegistrationResponse({
+        response: parsed.data.response as RegistrationResponseJSON,
+        expectedChallenge: challenge.challenge,
+        expectedOrigin,
+        expectedRPID: rpID,
+        requireUserVerification: true,
+      });
+    } catch {
+      return c.json({ error: "registration_failed" }, 400);
+    }
+    if (!verification.verified || !verification.registrationInfo) {
+      return c.json({ error: "registration_failed" }, 400);
+    }
+    const [consumedEnrollment] = await db.update(preprovisionedEnrollments)
+      .set({ consumedAt: new Date() })
+      .where(and(
+        eq(preprovisionedEnrollments.id, enrollment.id),
+        isNull(preprovisionedEnrollments.consumedAt),
+        gt(preprovisionedEnrollments.expiresAt, new Date()),
+      )).returning();
+    if (!consumedEnrollment) return c.json({ error: "invalid_token" }, 400);
+    const info = verification.registrationInfo;
+    try {
+      await db.insert(passkeyCredentials).values({
+        id: crypto.randomUUID(),
+        userId: enrollment.userId,
+        credentialId: info.credential.id,
+        publicKey: Buffer.from(info.credential.publicKey).toString("base64url"),
+        counter: info.credential.counter,
+        transports: info.credential.transports ?? [],
+        deviceType: info.credentialDeviceType,
+        backedUp: info.credentialBackedUp,
+        nickname: sanitizeNickname(parsed.data.nickname),
+      });
+    } catch (error) {
+      if (isUniqueViolation(error)) return c.json({ error: "credential_exists" }, 409);
+      throw error;
+    }
+    return c.json({ ok: true });
   });
 
   app.onError((error, c) => {

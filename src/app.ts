@@ -1,3 +1,4 @@
+import { getConnInfo } from "@hono/node-server/conninfo";
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -26,7 +27,7 @@ import {
   type MicrosoftService,
   userFacingMicrosoftAuthError,
 } from "./microsoft.js";
-import { clientIp, rateLimit, RateLimiter } from "./middleware/rateLimit.js";
+import { clientIp, isTrustedProxy, rateLimit, RateLimiter } from "./middleware/rateLimit.js";
 import { log } from "./log.js";
 import type { Database } from "./database/client.js";
 import type { AuditService } from "./audit.js";
@@ -313,6 +314,13 @@ export function createApp(
     clientAssertions: false,
     introspection: false,
   };
+  const authMethods = [
+    "client_secret_basic",
+    "client_secret_post",
+    "none",
+    ...(features.clientAssertions ? ["private_key_jwt"] : []),
+    ...(config.mtlsClientCertHeader ? ["tls_client_auth"] : []),
+  ];
 
   const openidConfiguration = {
     issuer: config.issuer,
@@ -327,7 +335,7 @@ export function createApp(
     grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
     subject_types_supported: ["public"],
     id_token_signing_alg_values_supported: ["RS256"],
-    token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
+    token_endpoint_auth_methods_supported: authMethods,
     scopes_supported: ["openid", "profile", "email", "offline_access"],
     claims_supported: ["sub", "name", "picture", "email", "auth_time", "nonce"],
     code_challenge_methods_supported: ["S256"],
@@ -339,7 +347,6 @@ export function createApp(
     ...(features.dpop ? { dpop_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"] } : {}),
     ...(features.clientAssertions ? {
       token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
-      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
     } : {}),
     ...(features.jar ? {
       request_parameter_supported: true,
@@ -355,7 +362,7 @@ export function createApp(
     revocation_endpoint_auth_methods_supported: ["client_secret_basic", "none"],
     response_types_supported: ["code"],
     grant_types_supported: ["authorization_code", "refresh_token", "client_credentials"],
-    token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "none"],
+    token_endpoint_auth_methods_supported: authMethods,
     code_challenge_methods_supported: ["S256"],
     ...(features.par ? {
       pushed_authorization_request_endpoint: `${config.issuer}/oauth/par`,
@@ -365,7 +372,6 @@ export function createApp(
     ...(features.dpop ? { dpop_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"] } : {}),
     ...(features.clientAssertions ? {
       token_endpoint_auth_signing_alg_values_supported: ["ES256", "ES384", "EdDSA", "RS256"],
-      token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post", "private_key_jwt", "none"],
     } : {}),
     ...(features.jar ? {
       request_parameter_supported: true,
@@ -377,6 +383,18 @@ export function createApp(
   const trustedProxyCidrs = config.trustedProxyCidrs ?? ["127.0.0.1/8", "::1/128"];
   const limitKey = (label: string) => (c: Context) =>
     `${label}:${clientIp(c, undefined, trustedProxyCidrs)}`;
+  const mtlsThumbprint = (c: Context) => {
+    const header = config.mtlsClientCertHeader;
+    if (!header) return undefined;
+    try {
+      const remote = getConnInfo(c).remote.address;
+      if (!isTrustedProxy(remote, trustedProxyCidrs)) return undefined;
+    } catch {
+      return undefined;
+    }
+    const value = c.req.header(header)?.trim().toLowerCase();
+    return value && /^[a-f0-9]{64}$/.test(value) ? value : undefined;
+  };
   const bodyGuard = (maxSize: number) => bodyLimit({
     maxSize,
     onError: (c) => c.json({ error: "payload_too_large", error_description: "Request body is too large" }, 413),
@@ -766,6 +784,7 @@ export function createApp(
       microsoftConfigured: Boolean(config.microsoft),
       passkeysEnabled: features.passkeys,
       recoveryCodesEnabled: features.recoveryCodes,
+      accountCenterEnabled: features.accountCenter,
       loginHint: request.loginHint,
     });
   });
@@ -877,7 +896,10 @@ export function createApp(
   app.post("/oauth/token", async (c) => {
     const body = await oauthRequestBody(c);
     const grantType = formValue(body, "grant_type");
-    const credentials = clientCredentials(c, body, grantType === "client_credentials");
+    const credentials = {
+      ...clientCredentials(c, body, grantType === "client_credentials"),
+      clientCertificateThumbprint: mtlsThumbprint(c),
+    };
     if (credentials.clientAssertion && !features.clientAssertions) {
       throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
     }
@@ -929,7 +951,10 @@ export function createApp(
   if (features.par) {
     app.post("/oauth/par", async (c) => {
       const body = await oauthRequestBody(c);
-      const credentials = clientCredentials(c, body, true);
+      const credentials = {
+        ...clientCredentials(c, body, true),
+        clientCertificateThumbprint: mtlsThumbprint(c),
+      };
       if (credentials.clientAssertion && !features.clientAssertions) {
         throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
       }
@@ -960,7 +985,10 @@ export function createApp(
   if (features.introspection) {
     app.post("/oauth/introspect", async (c) => {
       const body = await oauthRequestBody(c);
-      const credentials = clientCredentials(c, body, true);
+      const credentials = {
+        ...clientCredentials(c, body, true),
+        clientCertificateThumbprint: mtlsThumbprint(c),
+      };
       if (credentials.clientAssertion && !features.clientAssertions) {
         throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
       }
@@ -993,12 +1021,21 @@ export function createApp(
   app.post("/oauth/revoke", async (c) => {
     const body = await oauthRequestBody(c);
     const token = formValue(body, "token");
-    const credentials = clientCredentials(c, body);
+    const credentials = {
+      ...clientCredentials(c, body),
+      clientCertificateThumbprint: mtlsThumbprint(c),
+    };
     if (credentials.clientAssertion && !features.clientAssertions) {
       throw new OAuthError("invalid_client", "private_key_jwt client authentication is disabled", 401);
     }
     if (!token) throw new OAuthError("invalid_request", "token is required");
-    await oauth.revoke(token, credentials.clientId, credentials.clientSecret, credentials.clientAssertion);
+    await oauth.revoke(
+      token,
+      credentials.clientId,
+      credentials.clientSecret,
+      credentials.clientAssertion,
+      credentials.clientCertificateThumbprint,
+    );
     await recordAudit(c, {
       actorType: "client",
       actorId: credentials.clientId || "assertion-client",
@@ -1095,9 +1132,11 @@ export function createApp(
     };
     app.use("/oauth/passkey/*", authBodyLimit, rateLimit(limiter, limitKey("passkey")));
     app.use("/oauth/recovery/*", authBodyLimit, rateLimit(limiter, limitKey("recovery")));
+    app.use("/oauth/preprovision/*", authBodyLimit, rateLimit(limiter, limitKey("preprovision")));
     app.use("/account/*", authBodyLimit, rateLimit(limiter, limitKey("account")));
     app.use("/oauth/passkey/*", auditFeature("auth.passkey"));
     app.use("/oauth/recovery/*", auditFeature("auth.recovery"));
+    app.use("/oauth/preprovision/*", auditFeature("auth.preprovision"));
     app.use("/account/*", auditFeature("account.security"));
     if (features.stepUp) {
       app.use("/account/*", async (c, next) => {

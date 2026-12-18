@@ -1,4 +1,5 @@
-import { generateKeyPair, exportJWK, SignJWT } from "jose";
+import { createHash } from "node:crypto";
+import { calculateJwkThumbprint, exportJWK, generateKeyPair, SignJWT } from "jose";
 import { Hono } from "hono";
 import { beforeAll, describe, expect, it, vi } from "vitest";
 import { basisAuth, requirePermissions, requireScopes, type AuthVariables } from "./auth.js";
@@ -48,6 +49,40 @@ describe("resource-server middleware", () => {
     );
     return instance;
   }
+
+  it("requires a matching DPoP proof for a bound access token", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn().mockResolvedValue(new Response(JSON.stringify({ keys: [publicJwk] }))),
+    );
+    const dpopKeys = await generateKeyPair("ES256", { extractable: true });
+    const dpopPublic = await exportJWK(dpopKeys.publicKey);
+    const jkt = await calculateJwkThumbprint(dpopPublic, "sha256");
+    const accessToken = await token({ cnf: { jkt } });
+    const proof = await new SignJWT({
+      htm: "GET",
+      htu: "http://localhost/protected",
+      ath: createHash("sha256").update(accessToken).digest("base64url"),
+    })
+      .setProtectedHeader({ typ: "dpop+jwt", alg: "ES256", jwk: dpopPublic })
+      .setJti("proof-one")
+      .setIssuedAt()
+      .sign(dpopKeys.privateKey);
+    const boundApp = app();
+    const missing = await boundApp.request("/protected", {
+      headers: { authorization: `Bearer ${accessToken}` },
+    });
+    expect(missing.status).toBe(401);
+    const accepted = await boundApp.request("/protected", {
+      headers: { authorization: `DPoP ${accessToken}`, DPoP: proof },
+    });
+    expect(accepted.status).toBe(200);
+    const replayed = await boundApp.request("/protected", {
+      headers: { authorization: `DPoP ${accessToken}`, DPoP: proof },
+    });
+    expect(replayed.status).toBe(401);
+    vi.unstubAllGlobals();
+  });
 
   it("accepts a correctly scoped access token", async () => {
     vi.stubGlobal(

@@ -9,6 +9,7 @@ import {
 import type { Database } from "../database/client.js";
 import { resourceScopeNames } from "../database/resource-scopes.js";
 import {
+  hashClientSecret,
   secretMatches,
   type ClientOwner,
   type StoredClientMetadata,
@@ -219,8 +220,23 @@ export function createOAuthService(
     const client = requireClient(await clientCache.get(clientId), clientId, 401);
     if (client.metadata.public) {
       if (secret) throw new OAuthError("invalid_client", "Public clients must not send a secret", 401, 14003);
-    } else if (!secret || !(await clientSecretMatches(client, secret))) {
-      throw new OAuthError("invalid_client", "Client authentication failed", 401, 14004);
+    } else {
+      const primaryMatched = Boolean(secret && await secretMatches(secret, client.secretHash));
+      const previousMatched = !primaryMatched && Boolean(
+        secret &&
+        client.previousSecretHash &&
+        client.previousSecretExpiresAt &&
+        client.previousSecretExpiresAt.getTime() > Date.now() &&
+        await secretMatches(secret, client.previousSecretHash),
+      );
+      if (!primaryMatched && !previousMatched) {
+        throw new OAuthError("invalid_client", "Client authentication failed", 401, 14004);
+      }
+      if (primaryMatched && secret && client.secretHash?.startsWith("scrypt:") && typeof db.update === "function") {
+        await db.update(oidcClients).set({ secretHash: await hashClientSecret(secret) })
+          .where(and(eq(oidcClients.clientId, clientId), eq(oidcClients.secretHash, client.secretHash)));
+        clientCache.invalidate(clientId);
+      }
     }
     return client;
   }
@@ -248,9 +264,22 @@ export function createOAuthService(
     clientId?: string;
     clientSecret?: string;
     clientAssertion?: string;
+    clientCertificateThumbprint?: string;
     endpointPath?: string;
   }) {
     if (!input.clientAssertion) {
+      if (input.clientCertificateThumbprint && !input.clientSecret) {
+        if (!input.clientId) throw new OAuthError("invalid_client", "client_id is required with mTLS", 401, 14004);
+        const client = requireClient(await clientCache.get(input.clientId), input.clientId, 401);
+        if (client.metadata.public) {
+          throw new OAuthError("invalid_client", "Public clients cannot use mTLS authentication", 401, 14004);
+        }
+        const thumbprints = client.metadata.mtlsCertificateThumbprints ?? [];
+        if (!thumbprints.includes(input.clientCertificateThumbprint.toLowerCase())) {
+          throw new OAuthError("invalid_client", "mTLS certificate is not registered for this client", 401, 14004);
+        }
+        return client;
+      }
       return authenticateClient(input.clientId ?? "", input.clientSecret);
     }
     let assertionClientId: string;
@@ -728,6 +757,7 @@ export function createOAuthService(
     clientId: string;
     clientSecret?: string;
     clientAssertion?: string;
+    clientCertificateThumbprint?: string;
     redirectUri?: string;
     codeVerifier?: string;
     dpopJkt?: string;
@@ -736,6 +766,7 @@ export function createOAuthService(
       clientId: input.clientId,
       clientSecret: input.clientSecret,
       clientAssertion: input.clientAssertion,
+      clientCertificateThumbprint: input.clientCertificateThumbprint,
       endpointPath: "/oauth/token",
     });
     const [authorizationCode] = await db
@@ -837,12 +868,14 @@ export function createOAuthService(
     clientId: string;
     clientSecret?: string;
     clientAssertion?: string;
+    clientCertificateThumbprint?: string;
     dpopJkt?: string;
   }) {
     const client = await authenticateClientRequest({
       clientId: input.clientId,
       clientSecret: input.clientSecret,
       clientAssertion: input.clientAssertion,
+      clientCertificateThumbprint: input.clientCertificateThumbprint,
       endpointPath: "/oauth/token",
     });
     const tokenHash = hashToken(input.refreshToken);
@@ -936,6 +969,7 @@ export function createOAuthService(
     clientId: string;
     clientSecret?: string;
     clientAssertion?: string;
+    clientCertificateThumbprint?: string;
     scope?: string;
     resource?: string;
     dpopJkt?: string;
@@ -944,6 +978,7 @@ export function createOAuthService(
       clientId: input.clientId,
       clientSecret: input.clientSecret,
       clientAssertion: input.clientAssertion,
+      clientCertificateThumbprint: input.clientCertificateThumbprint,
       endpointPath: "/oauth/token",
     });
     if (client.metadata.public) {
@@ -981,11 +1016,18 @@ export function createOAuthService(
     };
   }
 
-  async function revoke(token: string, clientId: string, clientSecret?: string, clientAssertion?: string) {
+  async function revoke(
+    token: string,
+    clientId: string,
+    clientSecret?: string,
+    clientAssertion?: string,
+    clientCertificateThumbprint?: string,
+  ) {
     await authenticateClientRequest({
       clientId,
       clientSecret,
       clientAssertion,
+      clientCertificateThumbprint,
       endpointPath: "/oauth/revoke",
     });
     const access = await keys.readAccessToken(token).catch(() => undefined);

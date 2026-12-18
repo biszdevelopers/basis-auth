@@ -24,6 +24,8 @@ type ManagementOptions = {
   scope: string;
   sessions?: Pick<OAuthService, "listAuthorizationSessions" | "endAuthorizationSession">;
   stepUpMaxAgeSeconds?: number;
+  permissionsForActor?: (userId: string) => Promise<string[]>;
+  preprovisioningEnabled?: boolean;
   outbox?: {
     list: (input?: { limit?: number; audience?: string; status?: string }) => Promise<unknown[]>;
     retry: (id: string) => Promise<boolean>;
@@ -190,7 +192,14 @@ export function createInternalApp(
       if (claims.gty === "client_credentials" || claims.client_id !== management.clientId || !scopes.has(management.scope)) {
         throw new Error("actor token is not a portal user token");
       }
-      return { actor: { id: claims.sub, permissions: claims.permissions }, jti: claims.jti, authTime: claims.auth_time };
+      const livePermissions = management.permissionsForActor
+        ? await management.permissionsForActor(claims.sub)
+        : claims.permissions;
+      return {
+        actor: { id: claims.sub, permissions: livePermissions },
+        jti: claims.jti,
+        authTime: claims.auth_time,
+      };
     } catch {
       throw new InternalApplicationError(403, "forbidden", "Invalid access token");
     }
@@ -310,6 +319,19 @@ export function createInternalApp(
         return { delivered };
       }));
     }
+    app.post("/internal/management/users/preprovision", (c) => managed(c, async (who) => {
+      if (!management.preprovisioningEnabled) {
+        throw new InternalApplicationError(404, "not_found", "Pre-provisioning is disabled");
+      }
+      if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User pre-provisioning requires BiszPortal.Users.update");
+      }
+      const body = z.object({
+        email: z.email(),
+        displayName: z.string().trim().max(200).optional(),
+      }).parse(await c.req.json());
+      return users.preprovisionUser(body);
+    }));
     app.get("/internal/management/users/:userId/export", (c) => managed(c, async (who) => {
       const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
       if (who.id.toLowerCase() !== userId && !new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
@@ -358,7 +380,7 @@ export function createInternalApp(
       z.object({ action: z.literal("remove"), scope: z.string().min(1) }),
     ]);
     const logoutUrisSchema = z.object({
-      backchannelLogoutUris: z.array(backchannelLogoutUriSchema).optional(),
+      backchannelLogoutUris: z.array(backchannelLogoutUriSchema).max(10).optional(),
       backchannelLogoutUri: backchannelLogoutUriSchema.nullable().optional(),
     }).refine(
       (value) => value.backchannelLogoutUris !== undefined || value.backchannelLogoutUri !== undefined,
