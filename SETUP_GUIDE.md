@@ -108,6 +108,9 @@ separately; never reuse a client across environments.
       (up to 10; HTTPS or exact hostname `localhost` HTTP; no credentials or
       fragments). Private or loopback receiver hosts must be listed in the
       operator's `OUTBOUND_PRIVATE_ALLOWLIST`.
+- [ ] Optional federation provider availability for your organization's users
+      (see the federated sign-in section below) if you want additional sign-in
+      buttons beside Microsoft.
 - [ ] Internal API base URL, if your service calls the private management or
       user endpoints, and whether your resource is a trusted reader
       (`OIDC_RESOURCES_JSON` resources are trusted automatically;
@@ -766,10 +769,39 @@ returns `403 step_up_required`.
   `{"ok":true}`). Errors include `400 invalid_token`,
   `400 registration_failed`, `400 invalid_request`, and `409
   credential_exists`.
+- Federated sign-in: with `FEATURE_FEDERATION=true`, configure
+  `FEDERATION_PROVIDERS_JSON` as an array of `{id, name, issuer, clientId,
+  clientSecret, scopes?, organizationIds?, autoProvision?}` entries. IDs are
+  unique lowercase slugs, `issuer` is an OIDC issuer URL (HTTPS required in
+  production), `scopes` defaults to `openid profile email` and must include
+  `openid`, and `organizationIds` restricts which organizations may use the
+  provider. `autoProvision` defaults to `false`. `/oauth/interaction` returns
+  the providers allowed for that client; the browser starts login with
+  `GET /oauth/federation/:providerId/start` (requires the interaction cookie)
+  and returns to `GET /oauth/callback/federation/:providerId`, which consumes a
+  single-use 10-minute state/PKCE/nonce flow. A login succeeds only for an
+  identity already linked to a user, or when `autoProvision` is true, the
+  provider asserts a verified email, the email domain maps to an allowed
+  organization, no existing user has that email, and the client's filter/org
+  rules pass. Existing emails are never linked silently; the user gets
+  `account_link_required` and must link while signed in.
+- Federated account linking (requires `FEATURE_FEDERATION` and
+  `FEATURE_ACCOUNT_CENTER`): `GET /account/linked-identities` lists linked
+  identities and allowed providers; `POST /account/linked-identities/:providerId/start`
+  (same-origin, returns `{redirectTo}`) begins a link flow bound to the signed-in
+  user, and its callback attaches the verified provider identity to that user
+  only. `DELETE /account/linked-identities/:id` unlinks an owned identity and
+  rejects removal of a user's primary `federation:<providerId>` identity with
+  `409 cannot_unlink_primary`. `/account/summary` includes a `federation` object
+  with `linkedIdentities` and `providers`. Duplicate provider links return
+  `409 conflict`.
 - Audit viewers: `GET /internal/audit/events` (query `limit` up to 200,
-  `beforeId`, `action`, `actorId`) and `GET /internal/audit/verify` (query
-  `limit`) require `BiszPortal.Users.read`. Verification returns
-  `{valid, checked, brokenAtId?}` for the HMAC hash chain.
+  `beforeId`, `action`, `actorId`), `GET /internal/audit/verify` (optional
+  `checkpoint` token; verifies the entire retained chain in batches), and
+  `GET /internal/audit/checkpoint` (returns `{lastId, eventHash, checkpoint}`
+  signed with the audit HMAC key ring) require `BiszPortal.Users.read`.
+  Verification returns `{valid, checked, brokenAtId?}`; storing checkpoints
+  externally detects truncation or tail replacement between verifications.
 - Webhook outbox: `GET /internal/webhooks/deliveries` (query `limit`,
   `audience`, `status`) requires `BiszPortal.Users.read`;
   `POST /internal/webhooks/deliveries/:id/retry` requires
@@ -925,6 +957,13 @@ For all resources:
       management pre-provisioning creates a user and enrollment token
       (24-hour single-use), `/oauth/preprovision/options` and `/enroll` register
       a passkey once, and replaying the token fails with `invalid_token`.
+- [ ] If `FEATURE_FEDERATION` is enabled: a configured provider appears for
+      allowed clients, its start route redirects to the provider, the single-use
+      callback creates a session with `federation:<id>` for a linked identity or
+      an allowed verified auto-provision, replayed state fails, and an existing
+      email returns `account_link_required` instead of linking automatically.
+      With the account center enabled, link and unlink flows update
+      `/account/linked-identities` and `/account/summary.federation`.
 - [ ] If `FEATURE_STEP_UP` is enabled: portal non-GET management requests and
       account mutations with stale authentication return `403 step_up_required`.
 - [ ] Audit events for login, consent, logout, token issuance/revocation,

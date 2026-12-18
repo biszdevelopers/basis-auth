@@ -34,6 +34,7 @@ Protocol endpoints (additional endpoints are exposed only when their feature fla
 | `/oauth/passkey/options`, `/oauth/passkey/login` | Passkey (WebAuthn) sign-in (`FEATURE_PASSKEYS`) |
 | `/oauth/recovery/login` | Single-use recovery-code sign-in (`FEATURE_RECOVERY_CODES`) |
 | `/oauth/preprovision/options`, `/oauth/preprovision/enroll` | Enrollment-token passkey registration (`FEATURE_PREPROVISIONING` and `FEATURE_PASSKEYS`) |
+| `/oauth/federation/:providerId/start`, `/oauth/callback/federation/:providerId` | Configured upstream OIDC provider login (`FEATURE_FEDERATION`); account linking uses `/account/linked-identities/*` |
 | `/account/*` | Account center APIs: passkeys, recovery codes, sessions, and consents (feature-gated) |
 | `GET /health` | Liveness: returns only `{"status":"ok"}` with `Cache-Control: no-store` |
 | `GET /ready` | Readiness: database check, `200 {"status":"ready"}` or `503 {"status":"unavailable"}` |
@@ -159,8 +160,8 @@ Security notes:
 - Profile pictures accept only raster PNG, JPEG, GIF, and WebP by magic bytes (5 MiB, 4096 px per side, 16 MP maximum); SVG is rejected. Microsoft picture fetches are limited to HTTPS Microsoft hosts, three redirects, five seconds, and 5 MB, and fall back to a generated identicon on failure.
 - Outbound webhook requests use the shared SSRF-safe fetch: public IP addresses only by default, DNS answers validated and pinned, no redirects, and time/size caps. Add private targets to `OUTBOUND_PRIVATE_ALLOWLIST` (hostnames, `*.suffix`, or CIDRs).
 - `/internal/users/:userId` and `/internal/users/:userId/picture` require a resource credential for a trusted reader: resources declared in `OIDC_RESOURCES_JSON` or listed in `INTERNAL_USER_READ_RESOURCES_JSON`. Portal-created resources are untrusted until listed. `PATCH /internal/users/:userId` additionally requires membership in `INTERNAL_USER_WRITE_RESOURCES_JSON`.
-- Passkeys, recovery codes, pre-provisioning, account center, step-up, PAR, JAR, DPoP, client assertions, and introspection are disabled by default behind feature flags. `FEATURE_FEDERATION` remains reserved and unimplemented.
-- Audit events are stored in a tamper-evident HMAC hash chain with redacted metadata and pruned after `AUDIT_RETENTION_DAYS` (default 365). Management actors require `BiszPortal.Users.read` to view or verify audit events and webhook deliveries.
+- Passkeys, recovery codes, pre-provisioning, account center, step-up, federation, PAR, JAR, DPoP, client assertions, and introspection are disabled by default behind feature flags. Federated providers come from `FEDERATION_PROVIDERS_JSON`; auto-provisioning requires a provider-verified email, mapped organization, no existing email, and explicit opt-in, while linking an existing account is an authenticated account-center action.
+- Audit events are stored in a tamper-evident HMAC hash chain with redacted metadata and pruned after `AUDIT_RETENTION_DAYS` (default 365). Management actors require `BiszPortal.Users.read` to view, checkpoint, verify, or inspect webhook deliveries.
 - When `FEATURE_STEP_UP` is enabled, portal management non-GET requests require an actor token whose `auth_time` is within `STEP_UP_MAX_AGE_SECONDS` (default 300), and account-center mutations require a session whose `authenticatedAt` is within the same window; otherwise they return `403 step_up_required`.
 
 ## Downstream BFF integration
