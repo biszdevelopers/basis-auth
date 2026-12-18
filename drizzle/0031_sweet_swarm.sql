@@ -1,0 +1,1 @@
+ALTER TABLE "authorization_sessions" ADD COLUMN "dpop_jkt" text;

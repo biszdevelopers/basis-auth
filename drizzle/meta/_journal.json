@@ -211,6 +211,20 @@
       "when": 1797587925519,
       "tag": "0029_flippant_otto_octavius",
       "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "7",
+      "when": 1797589188339,
+      "tag": "0030_curvy_thundra",
+      "breakpoints": true
+    },
+    {
+      "idx": 31,
+      "version": "7",
+      "when": 1797589218326,
+      "tag": "0031_sweet_swarm",
+      "breakpoints": true
     }
   ]
 }
