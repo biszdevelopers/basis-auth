@@ -1,5 +1,6 @@
+import { startAuthentication } from "@simplewebauthn/browser";
 import { useCallback, useEffect, useState } from "react";
-import { ArrowRight, Building, Check, CircleAlert, CircleQuestionMark, ExternalLink, User } from "lucide-react";
+import { ArrowRight, Building, Check, CircleAlert, CircleQuestionMark, ExternalLink, KeyRound, User } from "lucide-react";
 import { Card, CardContent, CardDescription, CardFooter, CardHeader, CardTitle } from "./ui/card";
 import { Spinner } from "./ui/spinner";
 import { Fade } from "./ui/fade";
@@ -43,6 +44,8 @@ export interface AuthorizeSession {
       accountId: string,
       csrfToken: string,
       microsoftConfigured: boolean,
+      passkeysEnabled?: boolean,
+      recoveryCodesEnabled?: boolean,
 };
 
 function showAcceptedLoginTypes() {
@@ -61,7 +64,7 @@ export function LoginCard({
     onProfileReady: () => void;
 }) {
 
-    const [hold, setHold] = useState<false | "microsoft" | "consent" | "logout">(false);
+    const [hold, setHold] = useState<false | "microsoft" | "passkey" | "consent" | "logout">(false);
     const [loadingExited, setLoadingExited] = useState(false);
     const { toast } = useToast();
     const scopes = describeScopes(stat.login?.scopes ?? []);
@@ -110,6 +113,34 @@ export function LoginCard({
             setHold(false);
         }
     }
+
+    const visitPasskey = async () => {
+        setHold("passkey");
+        try {
+            const optionsResponse = await fetch("/oauth/passkey/options", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: "{}",
+            });
+            if (!optionsResponse.ok) throw new Error("Passkey options unavailable");
+            const options = await optionsResponse.json();
+            const assertion = await startAuthentication({ optionsJSON: options });
+            const verifyResponse = await fetch("/oauth/passkey/login", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({ response: assertion }),
+            });
+            if (!verifyResponse.ok) throw new Error("Passkey verification failed");
+            await onLogout();
+            setHold(false);
+        } catch {
+            toast({
+                title: "Could not sign in with a passkey",
+                description: "Try again or use Microsoft sign-in.",
+            });
+            setHold(false);
+        }
+    };
 
     const submitConsent = async (action: "allow" | "deny") => {
         if (!stat.login?.uid || !stat.login.csrfToken) return;
@@ -222,12 +253,20 @@ export function LoginCard({
                         <div className="flex flex-col gap-2 justify-between mt-4 sm:mt-0">
 
                         <Label className="mt-2">Sign in to<Label className="text-devconnect">{client?.name ?? "this application"}</Label></Label>
-                        <Label className="text-muted-foreground">with the only method below</Label>
+                        <Label className="text-muted-foreground">{stat.login?.passkeysEnabled ? "Choose a sign-in method below" : "with the only method below"}</Label>
                         
+                        {stat.login?.microsoftConfigured !== false && (
                         <Button className="gap-2" disabled={Boolean(hold)} onClick={visitMicrosoft}>
                             {hold !== "microsoft" ? <><MicrosoftLogo className="size-4" />
                             Microsoft</> : <Spinner></Spinner>}
                         </Button>
+                        )}
+                        {stat.login?.passkeysEnabled && (
+                        <Button variant="outline" className="gap-2" disabled={Boolean(hold)} onClick={visitPasskey}>
+                            {hold !== "passkey" ? <><KeyRound className="size-4" />
+                            Sign in with a passkey</> : <Spinner></Spinner>}
+                        </Button>
+                        )}
                         <div className="flex flex-row items-center mt-1">
                             <Building className="size-4 text-muted-foreground mr-1" />
                             {firstPartyOnly ? <><Label className="text-muted-foreground text-xs">A&nbsp;</Label>
