@@ -1136,6 +1136,91 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
     }
   });
 
+  it("re-checks federation provider organization restrictions for login auto-provisioning", async () => {
+    const idp = await startMockIdp();
+    const organizationRecordId = crypto.randomUUID();
+    const restrictedOrganizationId = crypto.randomUUID();
+    const suffix = `restricted-${crypto.randomUUID()}.example.test`;
+    const federationConfig: AppConfig = {
+      ...config,
+      features: { ...config.features, federation: true, accountCenter: true },
+      federationProviders: [{
+        id: "mockidp",
+        name: "Mock IdP",
+        issuer: idp.issuer,
+        clientId: "mock-client",
+        clientSecret: "mock-client-secret-value",
+        scopes: "openid profile email",
+        organizationIds: ["cbc6e1e2-a6bb-4002-bbdc-6da892a051a7"],
+        autoProvision: true,
+      }],
+    };
+    const fedSessions = createSessionService(db);
+    const federationApp = createApp(
+      federationConfig, oauth, keys, fedSessions, identity,
+      {} as never, undefined, undefined, db,
+    );
+    try {
+      await db.insert(organizations).values({
+        id: organizationRecordId,
+        organizationId: restrictedOrganizationId,
+      });
+      await db.insert(emailDomainSuffixes).values({
+        id: crypto.randomUUID(),
+        suffix,
+        organizationId: organizationRecordId,
+      });
+      await db.insert(oidcClientOrganizations).values({
+        clientId: "portal",
+        organizationId: organizationRecordId,
+      });
+      oauth.invalidateClient("portal");
+      const started = await oauth.startAuthorization({
+        initialUri: "/oauth/authorize",
+        clientId: "portal",
+        redirectUri: "https://portal.example.test/callback",
+        responseType: "code",
+        scope: "openid profile email",
+        resources: ["urn:basis:api:projects"],
+        state: "restricted-state",
+        nonce: "restricted-nonce",
+        codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        codeChallengeMethod: "S256",
+      });
+      const startResponse = await federationApp.request("/oauth/federation/mockidp/start", {
+        headers: { Cookie: `basis_bridge_id=${started.interactionToken}` },
+      });
+      expect(startResponse.status).toBe(302);
+      const authorizationUrl = new URL(startResponse.headers.get("location")!);
+      const email = `restricted-${crypto.randomUUID()}@${suffix}`;
+      const code = idp.issueCode({
+        nonce: authorizationUrl.searchParams.get("nonce")!,
+        sub: `restricted-sub-${crypto.randomUUID()}`,
+        email,
+        emailVerified: true,
+      });
+      const callback = await federationApp.request(
+        `/oauth/callback/federation/mockidp?code=${encodeURIComponent(code)}&state=${encodeURIComponent(authorizationUrl.searchParams.get("state")!)}`,
+        { headers: { Cookie: `basis_bridge_id=${started.interactionToken}` } },
+      );
+      expect(callback.status).toBe(303);
+      expect(callback.headers.get("location")).toBe("/oauth/authorize");
+      const errorCookie = callback.headers.getSetCookie()
+        .find((value) => value.startsWith("basis_bridge_error="));
+      const encoded = errorCookie?.match(/^basis_bridge_error=([^;]+)/)?.[1];
+      const error = JSON.parse(Buffer.from(decodeURIComponent(encoded!), "base64").toString("utf8")) as { error: string };
+      expect(error.error).toBe("access_denied");
+      expect(callback.headers.getSetCookie().some((value) => value.startsWith("basis_sso="))).toBe(false);
+      await expect(db.select().from(users).where(eq(users.email, email))).resolves.toEqual([]);
+    } finally {
+      await db.delete(oidcClientOrganizations).where(eq(oidcClientOrganizations.organizationId, organizationRecordId));
+      await db.delete(emailDomainSuffixes).where(eq(emailDomainSuffixes.suffix, suffix));
+      await db.delete(organizations).where(eq(organizations.id, organizationRecordId));
+      oauth.invalidateClient("portal");
+      await idp.close();
+    }
+  });
+
   it("anchors the audit chain with an external checkpoint and detects tampering", async () => {
     const audit = createAuditService(db, {
       key: deriveAuditKey(config.cookieKeys),

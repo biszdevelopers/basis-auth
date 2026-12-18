@@ -215,9 +215,10 @@ export function createFederationRoutes(deps: FederationRouteDeps) {
         }
       }
       const issuer = typeof claims.iss === "string" && claims.iss ? claims.iss : provider.issuer;
-      const emailValue = userInfo.email ?? claims.email;
+      const emailSource = typeof userInfo.email === "string" ? userInfo : claims;
+      const emailValue = emailSource.email;
       const email = typeof emailValue === "string" ? emailValue.trim().toLowerCase() : undefined;
-      const emailVerified = userInfo.email_verified === true || claims.email_verified === true;
+      const emailVerified = emailSource.email_verified === true;
       const displayNameValue = userInfo.name ?? claims.name;
       const displayName = typeof displayNameValue === "string" ? displayNameValue.slice(0, 200) : undefined;
       const subject = claims.sub;
@@ -232,6 +233,10 @@ export function createFederationRoutes(deps: FederationRouteDeps) {
         const user = await sessionUser(c);
         if (!user || !flow.userId || user.id !== flow.userId) {
           throw new OAuthError("access_denied", "Sign in before linking a federated identity", 403);
+        }
+        const organization = await identity.organizationForUser(user.id);
+        if (!organization || !providerAllowedForOrganizations(provider, [organization])) {
+          throw new OAuthError("access_denied", "This sign-in provider is not allowed for your organization", 403);
         }
         if (existingIdentity && existingIdentity.userId !== user.id) {
           throw new OAuthError("invalid_request", "This federated identity is already linked to another account", 409);
@@ -280,12 +285,16 @@ export function createFederationRoutes(deps: FederationRouteDeps) {
           ? await db.select({
               suffixId: emailDomainSuffixes.id,
               organizationRecordId: organizations.id,
+              organizationId: organizations.organizationId,
             }).from(emailDomainSuffixes)
             .innerJoin(organizations, eq(emailDomainSuffixes.organizationId, organizations.id))
             .where(eq(emailDomainSuffixes.suffix, domain)).limit(1)
           : [];
         if (!mapped) {
           throw new OAuthError("access_denied", "This email domain is not mapped to an organization", 403);
+        }
+        if (!providerAllowedForOrganizations(provider, [{ organizationId: mapped.organizationId }])) {
+          throw new OAuthError("access_denied", "This sign-in provider is not allowed for your organization", 403);
         }
         const organizationAllowed = oauthClient.organizations.some((entry) => entry.id === mapped.organizationRecordId);
         if (!organizationAllowed) {
@@ -338,7 +347,11 @@ export function createFederationRoutes(deps: FederationRouteDeps) {
       }
       assertClientAllowsEmail(oauthClient, user.email);
       const organization = await identity.organizationForUser(user.id);
-      if (!organization || !oauthClient.organizations.some((entry) => entry.id === organization.id)) {
+      if (
+        !organization ||
+        !providerAllowedForOrganizations(provider, [organization]) ||
+        !oauthClient.organizations.some((entry) => entry.id === organization.id)
+      ) {
         throw new OAuthError("access_denied", "This account is not allowed to sign in to this application", 403);
       }
       await oauth.attachUser(request.id, user.id, new Date());

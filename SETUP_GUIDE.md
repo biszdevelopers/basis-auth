@@ -775,7 +775,10 @@ returns `403 step_up_required`.
   unique lowercase slugs, `issuer` is an OIDC issuer URL (HTTPS required in
   production), `scopes` defaults to `openid profile email` and must include
   `openid`, and `organizationIds` restricts which organizations may use the
-  provider. `autoProvision` defaults to `false`. `/oauth/interaction` returns
+  provider.organizationIds restricts which organizations may use the provider
+  (checked for the client when listing providers and for the resolved user
+  organization during login, auto-provisioning, and account linking).
+  `autoProvision` defaults to `false`. `/oauth/interaction` returns
   the providers allowed for that client; the browser starts login with
   `GET /oauth/federation/:providerId/start` (requires the interaction cookie)
   and returns to `GET /oauth/callback/federation/:providerId`, which consumes a
