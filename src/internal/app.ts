@@ -5,6 +5,7 @@ import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { backchannelLogoutUriSchema } from "../config.js";
 import type { AuditService } from "../audit.js";
+import { metrics, metricsMiddleware } from "../observability.js";
 import type { KeyService } from "../oauth/keys.js";
 import type { createLogoutService } from "../oauth/logout.js";
 import type { OAuthService } from "../oauth/service.js";
@@ -23,6 +24,10 @@ type ManagementOptions = {
   scope: string;
   sessions?: Pick<OAuthService, "listAuthorizationSessions" | "endAuthorizationSession">;
   stepUpMaxAgeSeconds?: number;
+  outbox?: {
+    list: (input?: { limit?: number; audience?: string; status?: string }) => Promise<unknown[]>;
+    retry: (id: string) => Promise<boolean>;
+  };
 };
 
 type InternalEnvironment = { Variables: { resourceAudience: string; resourceSecret: string } };
@@ -50,6 +55,7 @@ export function createInternalApp(
   const app = new Hono<InternalEnvironment>();
   const userWriteResources = new Set(authentication.userWriteResources);
   app.use("*", secureHeaders());
+  app.use("*", metricsMiddleware("internal"));
   app.use("*", bodyLimit({
     maxSize: 8 * 1024 * 1024,
     onError: (c) => c.json({ error: "payload_too_large" }, 413),
@@ -81,6 +87,8 @@ export function createInternalApp(
       }
     });
   }
+
+  app.get("/internal/metrics", (c) => c.json(metrics.snapshot()));
 
   const requireUserRead = async (c: Context<InternalEnvironment>) => {
     if (authentication.canReadUsers && !(await authentication.canReadUsers(c.get("resourceAudience")))) {
@@ -280,6 +288,45 @@ export function createInternalApp(
         return audit.verifyChain({ limit: Number.isFinite(limit) ? limit : undefined });
       }));
     }
+    if (management.outbox) {
+      app.get("/internal/webhooks/deliveries", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Webhook history requires BiszPortal.Users.read");
+        }
+        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+        return {
+          deliveries: await management.outbox!.list({
+            limit: Number.isFinite(limit) ? limit : undefined,
+            audience: c.req.query("audience") || undefined,
+            status: c.req.query("status") || undefined,
+          }),
+        };
+      }));
+      app.post("/internal/webhooks/deliveries/:id/retry", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Webhook retry requires BiszPortal.Users.update");
+        }
+        const delivered = await management.outbox!.retry(c.req.param("id"));
+        return { delivered };
+      }));
+    }
+    app.get("/internal/management/users/:userId/export", (c) => managed(c, async (who) => {
+      const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
+      if (who.id.toLowerCase() !== userId && !new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User export requires BiszPortal.Users.read");
+      }
+      return users.exportUser(userId);
+    }));
+    app.delete("/internal/management/users/:userId", (c) => managed(c, async (who) => {
+      if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User deletion requires BiszPortal.Users.update");
+      }
+      const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
+      if (who.id.toLowerCase() === userId) {
+        throw new InternalApplicationError(400, "invalid_request", "You cannot delete your own account");
+      }
+      return users.deleteUser(userId);
+    }));
     const roleSchema = z.enum(["role.ADMIN", "role.GENERAL"]);
     const oauthScope = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
     const upstreamScopeSchema = z.string().trim().regex(oauthScope, "Enter one valid upstream scope").nullable();

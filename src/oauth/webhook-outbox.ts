@@ -141,6 +141,20 @@ export function createWebhookOutbox(
     return { delivered: results.some(Boolean), deliveredAny: results.some(Boolean), attempted: results.length };
   }
 
+  async function retry(id: string): Promise<boolean> {
+    const current = now();
+    const [reset] = await db.update(webhookDeliveries).set({
+      status: "pending",
+      attempts: 0,
+      nextAttemptAt: current,
+      leaseUntil: null,
+      lastError: null,
+      updatedAt: current,
+    }).where(eq(webhookDeliveries.id, id)).returning({ id: webhookDeliveries.id });
+    if (!reset) return false;
+    return attempt(id);
+  }
+
   async function flush(limit = 20): Promise<number> {
     const current = now();
     const due = await db.select({ id: webhookDeliveries.id }).from(webhookDeliveries).where(and(
@@ -180,7 +194,7 @@ export function createWebhookOutbox(
       .orderBy(sql`${webhookDeliveries.createdAt} desc`).limit(limit);
   }
 
-  return { enqueue, attempt, dispatch, flush, prune, list };
+  return { enqueue, attempt, retry, dispatch, flush, prune, list };
 }
 
 export type WebhookOutbox = ReturnType<typeof createWebhookOutbox>;

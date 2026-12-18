@@ -12,6 +12,7 @@ import { runMaintenance } from "./maintenance.js";
 import { createMicrosoftService } from "./microsoft.js";
 import { createKeyService } from "./oauth/keys.js";
 import { createLogoutService } from "./oauth/logout.js";
+import { createWebhookOutbox } from "./oauth/webhook-outbox.js";
 import { createOAuthService } from "./oauth/service.js";
 import { createSessionService } from "./oauth/sessions.js";
 import { createInternalUserService } from "./internal/users.js";
@@ -65,6 +66,9 @@ const internalUsers = createInternalUserService(db, emailDomains, {
   accessTokenRevocationGraceSeconds: config.accessTokenRevocationGraceSeconds,
 });
 const internalApplications = createInternalApplicationService(db, config.issuer, oauth.invalidateClient);
+const webhookOutbox = createWebhookOutbox(db, keys, {
+  maxAttempts: config.webhookOutboxMaxAttempts,
+});
 const app = createApp(
   config,
   oauth,
@@ -92,7 +96,8 @@ const internalApp = createInternalApp({
   scope: config.managementPortalScope,
   sessions: oauth,
   stepUpMaxAgeSeconds: config.features.stepUp ? config.stepUpMaxAgeSeconds : undefined,
-}, createLogoutService(db, keys), audit);
+  outbox: webhookOutbox,
+}, createLogoutService(db, keys, { outbox: webhookOutbox }), audit);
 
 const server = serve({ fetch: app.fetch, port: config.port }, () => {
   console.log(`basis-auth listening on port ${config.port} for ${config.issuer} (pid ${process.pid})`);

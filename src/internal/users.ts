@@ -4,9 +4,11 @@ import type { Database } from "../database/client.js";
 import type { EmailDomainService } from "../database/emailDomains.js";
 import {
   authSessions,
+  authorizationConsents,
   authorizationSessions,
   oidcClients,
   oidcPermissions,
+  passkeyCredentials,
   userApplications,
   userPermissions,
   users,
@@ -450,7 +452,80 @@ export function createInternalUserService(
     return (await findManagementUser(userId))!;
   }
 
-  return { listUsers, findUser, findPicture, patchUser, findManagementUser, patchManagementUser };
+  async function exportUser(userId: string) {
+    validateUserId(userId);
+    const user = await findUser(userId);
+    if (!user) throw new InternalUserError("User not found", 404, "user_not_found");
+    const [passkeys, sessions, consents, grants] = await Promise.all([
+      db.select({
+        id: passkeyCredentials.id,
+        nickname: passkeyCredentials.nickname,
+        deviceType: passkeyCredentials.deviceType,
+        backedUp: passkeyCredentials.backedUp,
+        createdAt: passkeyCredentials.createdAt,
+        lastUsedAt: passkeyCredentials.lastUsedAt,
+      }).from(passkeyCredentials).where(and(
+        eq(passkeyCredentials.userId, userId),
+        isNull(passkeyCredentials.revokedAt),
+      )),
+      db.select({
+        createdAt: authSessions.createdAt,
+        authenticatedAt: authSessions.authenticatedAt,
+        lastSeenAt: authSessions.lastSeenAt,
+        expiresAt: authSessions.expiresAt,
+        authMethods: authSessions.authMethods,
+      }).from(authSessions).where(eq(authSessions.userId, userId)),
+      db.select({
+        clientId: authorizationConsents.clientId,
+        scopes: authorizationConsents.scopes,
+        resources: authorizationConsents.resources,
+        updatedAt: authorizationConsents.updatedAt,
+      }).from(authorizationConsents).where(eq(authorizationConsents.userId, userId)),
+      db.select({
+        applicationId: userPermissions.applicationId,
+        permission: userPermissions.permission,
+      }).from(userPermissions).where(eq(userPermissions.userId, userId)),
+    ]);
+    return {
+      exportedAt: new Date().toISOString(),
+      user,
+      passkeys,
+      sessions,
+      consents,
+      permissions: grants,
+    };
+  }
+
+  async function deleteUser(userId: string) {
+    validateUserId(userId);
+    const removed = await db.transaction(async (tx) => {
+      const active = await tx.select({
+        jti: authorizationSessions.accessTokenJti,
+        resource: authorizationSessions.resource,
+        expiresAt: authorizationSessions.accessTokenExpiresAt,
+      }).from(authorizationSessions).where(and(
+        eq(authorizationSessions.userId, userId),
+        isNull(authorizationSessions.revokedAt),
+      ));
+      for (const session of active) {
+        if (!session.jti) continue;
+        await recordAccessTokenRevocation(tx, {
+          jti: session.jti,
+          audience: session.resource,
+          expiresAt: session.expiresAt,
+        }, revocationGraceSeconds);
+      }
+      const deleted = await tx.delete(users).where(eq(users.id, userId)).returning({ id: users.id });
+      return deleted.length > 0;
+    });
+    if (!removed) throw new InternalUserError("User not found", 404, "user_not_found");
+    return { deleted: true, userId };
+  }
+
+  return {
+    listUsers, findUser, findPicture, patchUser, findManagementUser, patchManagementUser,
+    exportUser, deleteUser,
+  };
 }
 
 export type InternalUserService = ReturnType<typeof createInternalUserService>;

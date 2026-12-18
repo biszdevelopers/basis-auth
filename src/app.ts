@@ -32,6 +32,7 @@ import type { Database } from "./database/client.js";
 import type { AuditService } from "./audit.js";
 import { createPasskeyRoutes } from "./auth/routes.js";
 import { createAccountRoutes } from "./auth/account-routes.js";
+import { metrics, metricsMiddleware } from "./observability.js";
 import { pkceChallenge, randomToken } from "./oauth/crypto.js";
 import { isRasterContentType } from "./security/images.js";
 
@@ -420,8 +421,20 @@ export function createApp(
       ? incoming
       : crypto.randomUUID();
     c.header("X-Request-Id", requestId);
+    const started = performance.now();
     await next();
+    if (config.environment !== "test") {
+      console.log(JSON.stringify({
+        level: "info",
+        requestId,
+        method: c.req.method,
+        path: c.req.path,
+        status: c.res.status,
+        durationMs: Number((performance.now() - started).toFixed(2)),
+      }));
+    }
   });
+  app.use("*", metricsMiddleware("public"));
   app.use("*", secureHeaders());
   app.use("*", async (c, next) => {
     await next();
