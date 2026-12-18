@@ -1,0 +1,273 @@
+import { createHmac, hkdfSync } from "node:crypto";
+import { and, desc, eq, lt, sql } from "drizzle-orm";
+import type { Database } from "./database/client.js";
+import { auditEvents } from "./database/schema.js";
+
+const AUDIT_KEY_SALT = "basis-auth-audit-v1";
+const AUDIT_KEY_INFO = "basis-auth:audit-hmac:v1";
+const DEFAULT_RETENTION_DAYS = 365;
+const DEFAULT_LIST_LIMIT = 50;
+const MAX_LIST_LIMIT = 200;
+const MAX_VERIFY_ROWS = 10_000;
+const MAX_METADATA_DEPTH = 5;
+const MAX_METADATA_STRING_LENGTH = 512;
+const SENSITIVE_KEY_FRAGMENTS = [
+  "token",
+  "secret",
+  "password",
+  "authorization",
+  "cookie",
+  "code_verifier",
+  "csrf",
+] as const;
+
+export const AUDIT_GENESIS_HASH = "0".repeat(64);
+
+export interface AuditEventInput {
+  actorType: "user" | "resource" | "client" | "system" | "anonymous" | string;
+  actorId?: string | null;
+  action: string;
+  targetType?: string | null;
+  targetId?: string | null;
+  outcome?: "success" | "failure" | "denied";
+  requestId?: string | null;
+  ip?: string | null;
+  metadata?: Record<string, unknown>;
+}
+
+export interface AuditEventRecord {
+  id: number;
+  actorType: string;
+  actorId: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  outcome: string;
+  requestId: string | null;
+  ip: string | null;
+  metadata: Record<string, unknown>;
+  prevHash: string;
+  eventHash: string;
+  createdAt: Date;
+}
+
+export interface AuditListInput {
+  limit?: number;
+  beforeId?: number;
+  action?: string;
+  actorId?: string;
+}
+
+export interface AuditVerifyInput {
+  limit?: number;
+}
+
+export interface AuditVerifyResult {
+  valid: boolean;
+  checked: number;
+  brokenAtId?: number;
+}
+
+export interface AuditHashFields {
+  actorType: string;
+  actorId: string | null;
+  action: string;
+  targetType: string | null;
+  targetId: string | null;
+  outcome: string;
+  requestId: string | null;
+  ip: string | null;
+  metadata: Record<string, unknown>;
+  createdAt: Date | string;
+}
+
+export function deriveAuditKey(cookieKeys: readonly string[]): Buffer {
+  const firstKey = cookieKeys[0];
+  if (firstKey === undefined || firstKey.length < 32) {
+    throw new Error("Audit key derivation requires a cookie key of at least 32 characters");
+  }
+  return Buffer.from(hkdfSync(
+    "sha256",
+    Buffer.from(firstKey, "utf8"),
+    Buffer.from(AUDIT_KEY_SALT, "utf8"),
+    Buffer.from(AUDIT_KEY_INFO, "utf8"),
+    32,
+  ));
+}
+
+function isSensitiveKey(key: string): boolean {
+  const normalized = key.toLowerCase();
+  return SENSITIVE_KEY_FRAGMENTS.some((fragment) => normalized.includes(fragment));
+}
+
+function sanitizeValue(value: unknown, depth: number): unknown {
+  if (typeof value === "string") return value.slice(0, MAX_METADATA_STRING_LENGTH);
+  if (typeof value === "number") return Number.isFinite(value) ? value : null;
+  if (value === null || typeof value === "boolean") return value;
+  if (Array.isArray(value)) {
+    if (depth >= MAX_METADATA_DEPTH) return null;
+    return value.map((item) => sanitizeValue(item, depth + 1) ?? null);
+  }
+  if (typeof value === "object") {
+    if (depth >= MAX_METADATA_DEPTH) return null;
+    const sanitized: Record<string, unknown> = {};
+    for (const [key, entry] of Object.entries(value as Record<string, unknown>)) {
+      if (isSensitiveKey(key)) continue;
+      const result = sanitizeValue(entry, depth + 1);
+      if (result !== undefined) sanitized[key] = result;
+    }
+    return sanitized;
+  }
+  return undefined;
+}
+
+export function sanitizeAuditMetadata(metadata: Record<string, unknown> | null | undefined): Record<string, unknown> {
+  if (metadata === null || metadata === undefined) return {};
+  const serialized = JSON.stringify(metadata);
+  if (serialized === undefined) return {};
+  const roundTripped: unknown = JSON.parse(serialized);
+  if (roundTripped === null || typeof roundTripped !== "object" || Array.isArray(roundTripped)) {
+    return {};
+  }
+  return sanitizeValue(roundTripped, 0) as Record<string, unknown>;
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value ?? null);
+  }
+  if (Array.isArray(value)) {
+    return `[${value.map((item) => canonicalJson(item)).join(",")}]`;
+  }
+  const record = value as Record<string, unknown>;
+  const keys = Object.keys(record).filter((key) => record[key] !== undefined).sort();
+  return `{${keys.map((key) => `${JSON.stringify(key)}:${canonicalJson(record[key])}`).join(",")}}`;
+}
+
+export function canonicalAuditPayload(fields: AuditHashFields): string {
+  return canonicalJson({
+    actorType: fields.actorType,
+    actorId: fields.actorId ?? null,
+    action: fields.action,
+    targetType: fields.targetType ?? null,
+    targetId: fields.targetId ?? null,
+    outcome: fields.outcome ?? "success",
+    requestId: fields.requestId ?? null,
+    ip: fields.ip ?? null,
+    metadata: fields.metadata ?? {},
+    createdAt: typeof fields.createdAt === "string" ? fields.createdAt : fields.createdAt.toISOString(),
+  });
+}
+
+export function buildAuditHash(key: Buffer, prevHash: string, fields: AuditHashFields): string {
+  return createHmac("sha256", key)
+    .update(`${prevHash}\n${canonicalAuditPayload(fields)}`)
+    .digest("hex");
+}
+
+function normalizeLimit(value: number | undefined, fallback: number, max: number): number {
+  if (value === undefined) return fallback;
+  if (!Number.isFinite(value)) throw new Error("limit must be a finite number");
+  return Math.min(max, Math.max(1, Math.floor(value)));
+}
+
+export function createAuditService(db: Database, options: { key: Buffer; retentionDays?: number }) {
+  const key = options.key;
+  const retentionDays = options.retentionDays ?? DEFAULT_RETENTION_DAYS;
+
+  async function log(input: AuditEventInput): Promise<void> {
+    const metadata = sanitizeAuditMetadata(input.metadata);
+    const createdAt = new Date();
+    const fields: AuditHashFields = {
+      actorType: input.actorType,
+      actorId: input.actorId ?? null,
+      action: input.action,
+      targetType: input.targetType ?? null,
+      targetId: input.targetId ?? null,
+      outcome: input.outcome ?? "success",
+      requestId: input.requestId ?? null,
+      ip: input.ip ?? null,
+      metadata,
+      createdAt,
+    };
+
+    await db.transaction(async (tx) => {
+      await tx.execute(sql`select pg_advisory_xact_lock(176436781, 2)`);
+      const [latest] = await tx.select({ eventHash: auditEvents.eventHash })
+        .from(auditEvents)
+        .orderBy(desc(auditEvents.id))
+        .limit(1);
+      const prevHash = latest?.eventHash ?? AUDIT_GENESIS_HASH;
+      const eventHash = buildAuditHash(key, prevHash, fields);
+      await tx.insert(auditEvents).values({
+        actorType: fields.actorType,
+        actorId: fields.actorId,
+        action: fields.action,
+        targetType: fields.targetType,
+        targetId: fields.targetId,
+        outcome: fields.outcome,
+        requestId: fields.requestId,
+        ip: fields.ip,
+        metadata: fields.metadata,
+        prevHash,
+        eventHash,
+        createdAt,
+      });
+    });
+  }
+
+  async function list(input: AuditListInput = {}): Promise<{ events: AuditEventRecord[] }> {
+    const limit = normalizeLimit(input.limit, DEFAULT_LIST_LIMIT, MAX_LIST_LIMIT);
+    const conditions = [];
+    if (input.beforeId !== undefined) conditions.push(lt(auditEvents.id, input.beforeId));
+    if (input.action !== undefined) conditions.push(eq(auditEvents.action, input.action));
+    if (input.actorId !== undefined) conditions.push(eq(auditEvents.actorId, input.actorId));
+
+    const events = await db.select().from(auditEvents)
+      .where(and(...conditions))
+      .orderBy(desc(auditEvents.id))
+      .limit(limit);
+    return { events };
+  }
+
+  /**
+   * Each row's eventHash is HMAC-SHA-256 over `${prevHash}\n${canonicalJson(row fields)}`
+   * with the stored prevHash. Every row after the first retained row must have
+   * prevHash equal to the previous row's eventHash. The first retained row's
+   * prevHash is treated as an anchor, so after prune() the deleted prefix cannot
+   * be verified without an external anchor.
+   */
+  async function verifyChain(input: AuditVerifyInput = {}): Promise<AuditVerifyResult> {
+    const limit = normalizeLimit(input.limit, MAX_VERIFY_ROWS, MAX_VERIFY_ROWS);
+    const rows = await db.select().from(auditEvents)
+      .orderBy(auditEvents.id)
+      .limit(limit);
+
+    let previousHash: string | null = null;
+    let checked = 0;
+    for (const row of rows) {
+      checked += 1;
+      if (previousHash !== null && row.prevHash !== previousHash) {
+        return { valid: false, checked, brokenAtId: row.id };
+      }
+      if (buildAuditHash(key, row.prevHash, row) !== row.eventHash) {
+        return { valid: false, checked, brokenAtId: row.id };
+      }
+      previousHash = row.eventHash;
+    }
+    return { valid: true, checked };
+  }
+
+  async function prune(now: Date = new Date()): Promise<number> {
+    if (!(retentionDays > 0)) return 0;
+    const cutoff = new Date(now.getTime() - retentionDays * 86_400_000);
+    const deleted = await db.delete(auditEvents)
+      .where(lt(auditEvents.createdAt, cutoff))
+      .returning({ id: auditEvents.id });
+    return deleted.length;
+  }
+
+  return { log, list, verifyChain, prune };
+}
+
+export type AuditService = ReturnType<typeof createAuditService>;

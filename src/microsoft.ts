@@ -6,6 +6,9 @@ import type { Database } from "./database/client.js";
 import { organizations, upstreamAuthRequests } from "./database/schema.js";
 import type { IdentityService } from "./identity.js";
 import { OAuthError } from "./oauth/errors.js";
+import { normalizeRasterPicture } from "./security/images.js";
+import { safeFetch } from "./security/outbound.js";
+import { getOutboundPolicyFromEnv } from "./security/outbound-policy.js";
 
 const MICROSOFT_SCOPE = "openid profile email User.Read";
 const MAX_PICTURE_BYTES = 5 * 1024 * 1024;
@@ -39,11 +42,11 @@ async function fetchProfilePicture(
   redirects = 0,
 ): Promise<Response> {
   if (!isAllowedProfilePictureUrl(url)) throw new Error("Profile picture host is not allowed");
-  const response = await fetch(url, {
+  const response = await safeFetch(url, {
     headers: { Authorization: `Bearer ${accessToken}` },
     redirect: "manual",
     signal: AbortSignal.timeout(5_000),
-  });
+  }, { ...getOutboundPolicyFromEnv(), timeoutMs: 5_000, maxBytes: MAX_PICTURE_BYTES });
   if (response.status >= 300 && response.status < 400) {
     const location = response.headers.get("location");
     if (!location || redirects >= MAX_PICTURE_REDIRECTS) {
@@ -64,13 +67,13 @@ async function profilePicture(
 
   try {
     const response = await fetchProfilePicture(new URL(pictureUrl), accessToken);
-    const contentType = response.headers.get("content-type");
-    if (!response.ok || !contentType?.startsWith("image/")) throw new Error("Profile picture unavailable");
-    const length = Number(response.headers.get("content-length") ?? 0);
-    if (Number.isFinite(length) && length > MAX_PICTURE_BYTES) throw new Error("Profile picture is too large");
-    const data = Buffer.from(await response.arrayBuffer());
-    if (data.length > MAX_PICTURE_BYTES) throw new Error("Profile picture is too large");
-    return { data, contentType };
+    if (!response.ok) throw new Error("Profile picture unavailable");
+    const contentType = response.headers.get("content-type") ?? "";
+    if (!contentType.toLowerCase().startsWith("image/")) throw new Error("Profile picture unavailable");
+    const bytes = Buffer.from(await response.arrayBuffer());
+    const normalized = normalizeRasterPicture({ data: bytes, contentType });
+    if (!normalized.ok) throw new Error("Profile picture is not a supported raster image");
+    return { data: normalized.data, contentType: normalized.contentType };
   } catch {
     return defaultProfilePicture(issuer, subject);
   }
@@ -87,12 +90,17 @@ export function createMicrosoftService(
     if (!appConfig.microsoft) throw new Error("Microsoft login is not configured");
     const issuer = new URL(`/${authority}`, new URL(appConfig.microsoft.issuer).origin);
     let configuration = discovered.get(authority);
-    configuration ??= client.discovery(
-      issuer,
-      appConfig.microsoft.clientId,
-      appConfig.microsoft.clientSecret,
-    );
-    discovered.set(authority, configuration);
+    if (!configuration) {
+      configuration = client.discovery(
+        issuer,
+        appConfig.microsoft.clientId,
+        appConfig.microsoft.clientSecret,
+      );
+      configuration.catch(() => {
+        if (discovered.get(authority) === configuration) discovered.delete(authority);
+      });
+      discovered.set(authority, configuration);
+    }
     return configuration;
   }
 
