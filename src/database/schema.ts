@@ -216,7 +216,10 @@ export const authSessions = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [index("auth_sessions_expires_at_idx").on(table.expiresAt)],
+  (table) => [
+    index("auth_sessions_expires_at_idx").on(table.expiresAt),
+    index("auth_sessions_user_id_idx").on(table.userId),
+  ],
 );
 
 export const authorizationRequests = pgTable(

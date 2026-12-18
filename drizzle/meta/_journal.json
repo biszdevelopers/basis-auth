@@ -225,6 +225,13 @@
       "when": 1797589218326,
       "tag": "0031_sweet_swarm",
       "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "7",
+      "when": 1797590244722,
+      "tag": "0032_yummy_steel_serpent",
+      "breakpoints": true
     }
   ]
 }
