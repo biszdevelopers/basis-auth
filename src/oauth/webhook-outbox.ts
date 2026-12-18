@@ -144,20 +144,29 @@ export function createWebhookOutbox(
     return false;
   }
 
-  async function pendingIds(eventKey: string): Promise<string[]> {
-    const rows = await db.select({ id: webhookDeliveries.id }).from(webhookDeliveries).where(and(
-      eq(webhookDeliveries.eventKey, eventKey),
-      eq(webhookDeliveries.status, "pending"),
-    ));
-    return rows.map((row) => row.id);
-  }
-
-  async function dispatch(event: WebhookEvent, uris: readonly string[]) {
+  async function dispatch(event: WebhookEvent, _uris: readonly string[]) {
     const eventKey = eventKeyFor(event);
-    await enqueue(event, uris);
-    const ids = await pendingIds(eventKey);
-    const results = await Promise.all(ids.map((id) => attempt(id)));
-    return { delivered: results.some(Boolean), deliveredAny: results.some(Boolean), attempted: results.length };
+    await enqueue(event, _uris);
+    const rows = await db.select({
+      id: webhookDeliveries.id,
+      uri: webhookDeliveries.uri,
+      status: webhookDeliveries.status,
+      nextAttemptAt: webhookDeliveries.nextAttemptAt,
+    }).from(webhookDeliveries).where(eq(webhookDeliveries.eventKey, eventKey));
+    const state = rows.map((row) => ({ ...row, delivered: row.status === "delivered" }));
+    let attempted = 0;
+    await Promise.all(state.map(async (entry) => {
+      if (entry.status !== "pending") return;
+      attempted += 1;
+      entry.delivered = await attempt(entry.id);
+    }));
+    const deliveredUris = state.filter((entry) => entry.delivered).map((entry) => entry.uri);
+    return {
+      delivered: deliveredUris.length > 0,
+      deliveredAny: deliveredUris.length > 0,
+      deliveredUris,
+      attempted,
+    };
   }
 
   async function retry(id: string): Promise<boolean> {

@@ -1,4 +1,4 @@
-import { createHmac, hkdfSync } from "node:crypto";
+import { createHmac, hkdfSync, timingSafeEqual } from "node:crypto";
 import { and, desc, eq, gt, lt, sql } from "drizzle-orm";
 import type { Database } from "./database/client.js";
 import { auditEvents } from "./database/schema.js";
@@ -60,6 +60,13 @@ export interface AuditListInput {
 
 export interface AuditVerifyInput {
   batchSize?: number;
+  checkpoint?: string;
+}
+
+export interface AuditCheckpoint {
+  lastId: number;
+  eventHash: string;
+  checkpoint: string;
 }
 
 export interface AuditVerifyResult {
@@ -251,7 +258,67 @@ export function createAuditService(db: Database, options: {
    * prevHash is treated as an anchor, so after prune() the deleted prefix cannot
    * be verified without an external anchor.
    */
+  function checkpointSignature(encoded: string): string {
+    return createHmac("sha256", key)
+      .update(`basis-auth-audit-checkpoint:v1:${encoded}`)
+      .digest("base64url");
+  }
+
+  function parseCheckpoint(token: string): { lastId: number; eventHash: string } {
+    const parts = token.split(".");
+    if (parts.length !== 3 || parts[0] !== "v1" || !parts[1] || !parts[2]) {
+      throw new Error("Audit checkpoint format is invalid");
+    }
+    const supplied = Buffer.from(parts[2], "utf8");
+    const validSignature = verificationKeys.some((candidate) => {
+      const expected = Buffer.from(
+        createHmac("sha256", candidate)
+          .update(`basis-auth-audit-checkpoint:v1:${parts[1]}`)
+          .digest("base64url"),
+        "utf8",
+      );
+      return expected.length === supplied.length && timingSafeEqual(expected, supplied);
+    });
+    if (!validSignature) throw new Error("Audit checkpoint signature is invalid");
+    const parsed = JSON.parse(Buffer.from(parts[1]!, "base64url").toString("utf8")) as {
+      v?: unknown;
+      lastId?: unknown;
+      eventHash?: unknown;
+    };
+    if (
+      parsed.v !== 1 ||
+      !Number.isSafeInteger(parsed.lastId) || (parsed.lastId as number) < 0 ||
+      typeof parsed.eventHash !== "string" || !/^[0-9a-f]{64}$/.test(parsed.eventHash)
+    ) {
+      throw new Error("Audit checkpoint payload is invalid");
+    }
+    return { lastId: parsed.lastId as number, eventHash: parsed.eventHash };
+  }
+
+  async function checkpoint(): Promise<AuditCheckpoint> {
+    const [latest] = await db.select({ id: auditEvents.id, eventHash: auditEvents.eventHash })
+      .from(auditEvents)
+      .orderBy(desc(auditEvents.id))
+      .limit(1);
+    const lastId = latest?.id ?? 0;
+    const eventHash = latest?.eventHash ?? AUDIT_GENESIS_HASH;
+    const encoded = Buffer.from(JSON.stringify({ v: 1, lastId, eventHash }), "utf8").toString("base64url");
+    return {
+      lastId,
+      eventHash,
+      checkpoint: `v1.${encoded}.${checkpointSignature(encoded)}`,
+    };
+  }
+
   async function verifyChain(input: AuditVerifyInput = {}): Promise<AuditVerifyResult> {
+    let expected: { lastId: number; eventHash: string } | undefined;
+    if (input.checkpoint) {
+      try {
+        expected = parseCheckpoint(input.checkpoint);
+      } catch {
+        return { valid: false, checked: 0 };
+      }
+    }
     const batchSize = Math.min(5000, Math.max(1, input.batchSize ?? 1000));
     let previousHash: string | null = null;
     let checked = 0;
@@ -275,6 +342,19 @@ export function createAuditService(db: Database, options: {
       afterId = rows[rows.length - 1]!.id;
       if (rows.length < batchSize) break;
     }
+    if (expected) {
+      if (expected.lastId === 0) {
+        if (afterId > 0) return { valid: false, checked };
+      } else {
+        const [anchored] = await db.select({ id: auditEvents.id, eventHash: auditEvents.eventHash })
+          .from(auditEvents)
+          .where(eq(auditEvents.id, expected.lastId))
+          .limit(1);
+        if (!anchored || anchored.eventHash !== expected.eventHash || afterId < expected.lastId) {
+          return { valid: false, checked };
+        }
+      }
+    }
     return { valid: true, checked };
   }
 
@@ -287,7 +367,7 @@ export function createAuditService(db: Database, options: {
     return deleted.length;
   }
 
-  return { log, list, verifyChain, prune };
+  return { log, list, verifyChain, prune, checkpoint };
 }
 
 export type AuditService = ReturnType<typeof createAuditService>;

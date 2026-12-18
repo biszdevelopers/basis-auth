@@ -293,7 +293,14 @@ export function createInternalApp(
         if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
           throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
         }
-        return audit.verifyChain();
+        const checkpoint = c.req.query("checkpoint") || undefined;
+        return audit.verifyChain({ checkpoint });
+      }));
+      app.get("/internal/audit/checkpoint", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        return audit.checkpoint();
       }));
     }
     if (management.outbox) {

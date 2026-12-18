@@ -51,7 +51,13 @@ function logoutApp(resources: { uris: string[] }[], issueLogoutToken = vi.fn().m
           return false;
         }
       }));
-      return { delivered: outcomes.some(Boolean), deliveredAny: outcomes.some(Boolean), attempted: outcomes.length };
+      const deliveredUris = uris.filter((_uri, index) => outcomes[index]);
+      return {
+        delivered: deliveredUris.length > 0,
+        deliveredAny: deliveredUris.length > 0,
+        deliveredUris,
+        attempted: outcomes.length,
+      };
     }),
   };
   const app = createInternalApp({
