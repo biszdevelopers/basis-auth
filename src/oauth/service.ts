@@ -64,6 +64,8 @@ async function requireResource(database: Pick<Database, "select">, audience: str
 export interface OAuthClient {
   clientId: string;
   secretHash: string | null;
+  previousSecretHash?: string | null;
+  previousSecretExpiresAt?: Date | null;
   resources: string[];
   requireConsent: boolean;
   filterMode: "whitelist" | "blacklist" | null;
@@ -198,11 +200,21 @@ export function createOAuthService(
     return client;
   }
 
+  async function clientSecretMatches(client: Pick<OAuthClient, "secretHash" | "previousSecretHash" | "previousSecretExpiresAt">, secret: string) {
+    if (await secretMatches(secret, client.secretHash)) return true;
+    return Boolean(
+      client.previousSecretHash &&
+      client.previousSecretExpiresAt &&
+      client.previousSecretExpiresAt.getTime() > Date.now() &&
+      await secretMatches(secret, client.previousSecretHash),
+    );
+  }
+
   async function authenticateClient(clientId: string, secret?: string) {
     const client = requireClient(await clientCache.get(clientId), clientId, 401);
     if (client.metadata.public) {
       if (secret) throw new OAuthError("invalid_client", "Public clients must not send a secret", 401, 14003);
-    } else if (!secret || !(await secretMatches(secret, client.secretHash))) {
+    } else if (!secret || !(await clientSecretMatches(client, secret))) {
       throw new OAuthError("invalid_client", "Client authentication failed", 401, 14004);
     }
     return client;
@@ -261,9 +273,11 @@ export function createOAuthService(
     }
 
     const sessionUser = input.session ? await identity.findUser(input.session.userId) : undefined;
-    if (sessionUser) assertClientAllowsEmail(client, sessionUser.email);
-    const sessionOrganization = sessionUser ? await identity.organizationForUser(sessionUser.id) : undefined;
-    const allowedSession = input.session && sessionOrganization && client.organizations.some(
+    if (sessionUser && !sessionUser.disabled) assertClientAllowsEmail(client, sessionUser.email);
+    const sessionOrganization = sessionUser && !sessionUser.disabled
+      ? await identity.organizationForUser(sessionUser.id)
+      : undefined;
+    const allowedSession = input.session && !sessionUser?.disabled && sessionOrganization && client.organizations.some(
       (organization) => organization.id === sessionOrganization.id,
     )
       ? input.session
@@ -336,8 +350,7 @@ export function createOAuthService(
         if (!person) return [];
         return [{
           id: person.id,
-          name: person.displayName?.trim() || person.email,
-          email: person.email,
+          name: person.displayName?.trim() || "Application owner",
           picture: person.picture && person.pictureContentType
             ? `/api/picture/${encodeURIComponent(person.id)}`
             : null,
@@ -487,7 +500,7 @@ export function createOAuthService(
     const permissions = await identity.permissionsFor(user.id, input.clientId, database);
     const accessTokenJti = randomToken();
     const accessToken = await keys.issueAccessToken(
-      { ...input, userId: user.id, jti: accessTokenJti, lifetimeSeconds },
+      { ...input, userId: user.id, jti: accessTokenJti, lifetimeSeconds, authenticatedAt: input.authenticatedAt },
       { user, permissions },
     );
     const response: Record<string, unknown> = {
@@ -542,6 +555,22 @@ export function createOAuthService(
       throw new OAuthError("invalid_grant", "Authorization code exchange failed");
     }
     if (authorizationCode.consumedAt) {
+      const revokedJti = await db.transaction(async (tx) => {
+        const [session] = await tx.update(authorizationSessions).set({ revokedAt: new Date() }).where(and(
+          eq(authorizationSessions.id, authorizationCode.requestId),
+          isNull(authorizationSessions.revokedAt),
+        )).returning({
+          jti: authorizationSessions.accessTokenJti,
+          resource: authorizationSessions.resource,
+          expiresAt: authorizationSessions.accessTokenExpiresAt,
+        });
+        if (!session?.jti) return undefined;
+        await recordAccessTokenRevocation(tx, {
+          jti: session.jti, audience: session.resource, expiresAt: session.expiresAt,
+        }, config.accessTokenRevocationGraceSeconds);
+        return session.jti;
+      });
+      if (revokedJti) await revocationDelivery.deliver(revokedJti);
       throw new OAuthError("invalid_grant", "Authorization code was already used");
     }
     return db.transaction(async (tx) => {
@@ -587,7 +616,7 @@ export function createOAuthService(
     clientId: string;
     clientSecret?: string;
   }) {
-    await authenticateClient(input.clientId, input.clientSecret);
+    const client = await authenticateClient(input.clientId, input.clientSecret);
     const tokenHash = hashToken(input.refreshToken);
     const result = await db.transaction(async (tx) => {
       // Serialize token rotation and revocation on the session row.
@@ -596,28 +625,64 @@ export function createOAuthService(
         inArray(authorizationSessions.id, tx.select({ id: refreshTokens.sessionId })
           .from(refreshTokens).where(eq(refreshTokens.tokenHash, tokenHash))),
       )).for("update");
-      if (!session?.accessTokenJti || session.revokedAt || !session.refreshExpiresAt || session.refreshExpiresAt <= new Date()) {
-        return { error: "Refresh token is invalid or expired" };
-      }
+      if (!session) return { error: "Refresh token is invalid or expired" };
+
+      const revokeSession = async (): Promise<string | undefined> => {
+        const [revoked] = await tx.update(authorizationSessions).set({ revokedAt: new Date() }).where(and(
+          eq(authorizationSessions.id, session.id),
+          isNull(authorizationSessions.revokedAt),
+        )).returning({
+          jti: authorizationSessions.accessTokenJti,
+          resource: authorizationSessions.resource,
+          expiresAt: authorizationSessions.accessTokenExpiresAt,
+        });
+        if (!revoked?.jti) return undefined;
+        await recordAccessTokenRevocation(tx, {
+          jti: revoked.jti, audience: revoked.resource, expiresAt: revoked.expiresAt,
+        }, config.accessTokenRevocationGraceSeconds);
+        return revoked.jti;
+      };
 
       const [stored] = await tx.select().from(refreshTokens).where(eq(refreshTokens.tokenHash, tokenHash));
       if (!stored) return { error: "Refresh token is invalid" };
       if (stored.consumedAt) {
-        await tx.update(authorizationSessions).set({ revokedAt: new Date() }).where(eq(authorizationSessions.id, session.id));
-        return { error: "Refresh token reuse detected" };
+        const revokedJti = await revokeSession();
+        return { error: "Refresh token reuse detected", revokedJti };
+      }
+      if (!session.accessTokenJti || session.revokedAt || !session.refreshExpiresAt || session.refreshExpiresAt <= new Date()) {
+        return { error: "Refresh token is invalid or expired" };
       }
 
       const resource = await requireResource(tx, session.resource);
       const user = await identity.findUser(session.userId, tx);
       if (!user || user.disabled) {
-        await tx.update(authorizationSessions).set({ revokedAt: new Date() }).where(eq(authorizationSessions.id, session.id));
-        return { error: "User is missing or disabled" };
+        const revokedJti = await revokeSession();
+        return { error: "User is missing or disabled", revokedJti };
+      }
+      let emailAllowed = true;
+      try {
+        assertClientAllowsEmail(client, user.email);
+      } catch {
+        emailAllowed = false;
+      }
+      const organization = await identity.organizationForUser(user.id);
+      const organizationAllowed = Boolean(
+        organization && client.organizations.some((entry) => entry.id === organization.id),
+      );
+      const nonPublicScopes = session.scopes.filter((scope) => !publicScopes.has(scope));
+      const allowedScopes = client.metadata.resourceScopes?.[session.resource] ?? client.metadata.scopes;
+      const scopesAllowed = scopesCover(allowedScopes, nonPublicScopes) &&
+        scopesCover(resource.scopes, nonPublicScopes);
+      if (!emailAllowed || !organizationAllowed || !scopesAllowed) {
+        const revokedJti = await revokeSession();
+        return { error: "Client access is no longer allowed", revokedJti };
       }
       const { response, accessTokenJti, accessTokenExpiresAt } = await issueTokenSet(tx, user, {
         clientId: session.clientId,
         scopes: session.scopes,
         resource: session.resource,
         grantType: "refresh_token",
+        authenticatedAt: session.authenticatedAt ?? undefined,
       }, accessTokenLifetimeFor(resource.backchannelLogoutUris));
       await tx.update(refreshTokens).set({ consumedAt: new Date() }).where(eq(refreshTokens.tokenHash, tokenHash));
       response.refresh_token = await issueRefreshToken(tx, session.id);
@@ -627,8 +692,8 @@ export function createOAuthService(
       }, config.accessTokenRevocationGraceSeconds);
       return { response, revokedJti: session.accessTokenJti };
     });
+    if (result.revokedJti) await revocationDelivery.deliver(result.revokedJti);
     if (result.error !== undefined) throw new OAuthError("invalid_grant", result.error);
-    await revocationDelivery.deliver(result.revokedJti);
     return result.response;
   }
 

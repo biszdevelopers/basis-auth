@@ -27,7 +27,7 @@ const app = createApp(
 );
 
 describe("health identity", () => {
-  it("reports the build and a sanitized database identity", async () => {
+  it("reports only a minimal public health response", async () => {
     const healthApp = createApp(
       {
         ...config,
@@ -46,15 +46,8 @@ describe("health identity", () => {
 
     expect(response.status).toBe(200);
     expect(response.headers.get("cache-control")).toBe("no-store");
-    expect(body).toMatchObject({
-      status: "ok",
-      environment: "test",
-      pid: process.pid,
-      database: { host: "db.example.test", port: 6543, database: "basis_auth" },
-    });
-    expect(typeof body.version).toBe("string");
-    expect(Number.isNaN(Date.parse(body.startedAt))).toBe(false);
-    expect(JSON.stringify(body)).not.toContain("super-secret");
+    expect(body).toEqual({ status: "ok" });
+    expect(response.headers.get("content-security-policy")).toContain("default-src 'self'");
   });
 });
 
@@ -297,7 +290,7 @@ describe("unexpected backend failures", () => {
     expect(response.headers.get("content-type")).toContain("text/html");
     const html = await response.text();
     expect(html).toContain('go back home</a></h1>');
-    expect(html).toContain("<script>console.error(");
+    expect(html).not.toContain("<script>");
     expect(html).not.toContain("server_error");
     expect(html).not.toContain("test failure");
     log.mockRestore();
@@ -1032,7 +1025,7 @@ describe("not-found responses", () => {
     expect(response.headers.get("content-type")).toContain("text/html");
     const html = await response.text();
     expect(html).toContain('go back home</a></h1>');
-    expect(html).toContain("<script>console.error(");
+    expect(html).not.toContain("<script>");
     expect(html).not.toContain("not_found");
   });
 

@@ -125,13 +125,11 @@ describe("client lookup", () => {
         {
           id: ownerOneId,
           name: "First Owner",
-          email: "first@example.test",
           picture: `/api/picture/${ownerOneId}`,
         },
         {
           id: ownerTwoId,
-          name: "second@example.test",
-          email: "second@example.test",
+          name: "Application owner",
           picture: null,
         },
       ],

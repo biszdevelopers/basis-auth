@@ -10,9 +10,11 @@ import {
   SignJWT,
   type JWK,
 } from "jose";
+import { eq } from "drizzle-orm";
 import { z } from "zod";
 import type { AppConfig } from "../config.js";
 import type { Database } from "../database/client.js";
+import { oidcClients } from "../database/schema.js";
 import type { IdentityService } from "../identity.js";
 import { isAccessTokenRevoked } from "./access-token-revocations.js";
 import { randomToken } from "./crypto.js";
@@ -61,6 +63,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       grantType?: "authorization_code" | "refresh_token";
       jti?: string;
       lifetimeSeconds?: number;
+      authenticatedAt?: Date;
     },
     preloaded?: { user?: UserState; permissions?: string[] },
   ) {
@@ -74,6 +77,7 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       scope: input.scopes.join(" "),
       permissions,
       gty: input.grantType ?? "authorization_code",
+      ...(input.authenticatedAt ? { auth_time: Math.floor(input.authenticatedAt.getTime() / 1000) } : {}),
     })
       .setProtectedHeader({ alg: "RS256", kid: activeJwk.kid, typ: "at+jwt" })
       .setIssuer(config.issuer)
@@ -140,13 +144,13 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
       .sign(signingKey);
   }
 
-  async function issueLogoutToken(userId: string, audience: string) {
+  async function issueLogoutToken(userId: string, audience: string, jti?: string) {
     return new SignJWT({ events: { "http://schemas.openid.net/event/backchannel-logout": {} } })
       .setProtectedHeader({ alg: "RS256", kid: activeJwk.kid, typ: "logout+jwt" })
       .setIssuer(config.issuer)
       .setSubject(userId)
       .setAudience(audience)
-      .setJti(crypto.randomUUID())
+      .setJti(jti ?? crypto.randomUUID())
       .setIssuedAt()
       .setExpirationTime("2m")
       .sign(signingKey);
@@ -183,6 +187,13 @@ export async function createKeyService(config: AppConfig, identity: IdentityServ
   async function verifyAccessToken(token: string, audience?: string) {
     const claims = await readAccessToken(token, audience);
     if (db && await isAccessTokenRevoked(db, claims.jti)) throw new Error("Access token has been revoked");
+    if (db) {
+      const [client] = await db.select({ metadata: oidcClients.metadata }).from(oidcClients)
+        .where(eq(oidcClients.clientId, claims.client_id)).limit(1);
+      if (!client || (client.metadata as { disabled?: boolean }).disabled === true) {
+        throw new Error("Access token client is unavailable");
+      }
+    }
     if (claims.gty === "client_credentials" && claims.sub === claims.client_id) {
       return claims;
     }

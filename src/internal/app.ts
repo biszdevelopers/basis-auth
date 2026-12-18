@@ -1,5 +1,6 @@
 import { DelegatedPermissionSet, type Permission } from "@basis/schema/permissions";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { backchannelLogoutUriSchema } from "../config.js";
@@ -25,6 +26,7 @@ type ManagementOptions = {
 type InternalEnvironment = { Variables: { resourceAudience: string; resourceSecret: string } };
 type ResourceAuthentication = {
   verifyResource: (audience: string, secret: string) => Promise<boolean>;
+  canReadUsers?: (audience: string) => Promise<boolean>;
   userWriteResources?: readonly string[];
 };
 
@@ -45,6 +47,10 @@ export function createInternalApp(
   const app = new Hono<InternalEnvironment>();
   const userWriteResources = new Set(authentication.userWriteResources);
   app.use("*", secureHeaders());
+  app.use("*", bodyLimit({
+    maxSize: 8 * 1024 * 1024,
+    onError: (c) => c.json({ error: "payload_too_large" }, 413),
+  }));
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     const secret = c.req.header("authorization")?.match(/^Bearer ([!-~]{1,256})$/i)?.[1];
@@ -57,7 +63,16 @@ export function createInternalApp(
     await next();
   });
 
+  const requireUserRead = async (c: Context<InternalEnvironment>) => {
+    if (authentication.canReadUsers && !(await authentication.canReadUsers(c.get("resourceAudience")))) {
+      return c.json({ error: "forbidden" }, 403);
+    }
+    return undefined;
+  };
+
   app.get("/internal/users/:userId", async (c) => {
+    const denied = await requireUserRead(c);
+    if (denied) return denied;
     try {
       const user = await users.findUser(c.req.param("userId"));
       return user ? c.json({ user }) : c.json({ error: "user_not_found" }, 404);
@@ -70,10 +85,18 @@ export function createInternalApp(
   });
 
   app.get("/internal/users/:userId/picture", async (c) => {
+    const denied = await requireUserRead(c);
+    if (denied) return denied;
     try {
       const picture = await users.findPicture(c.req.param("userId"));
-      if (!picture?.data || !picture.contentType) return c.json({ error: "picture_not_found" }, 404);
+      if (
+        !picture?.data ||
+        !picture.contentType ||
+        !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(picture.contentType)
+      ) return c.json({ error: "picture_not_found" }, 404);
       c.header("Content-Type", picture.contentType);
+      c.header("Content-Security-Policy", "default-src 'none'; sandbox");
+      c.header("Content-Disposition", 'inline; filename="picture"');
       return c.body(new Uint8Array(picture.data));
     } catch (error) {
       if (error instanceof InternalUserError) {
@@ -172,14 +195,15 @@ export function createInternalApp(
     if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
       throw new InternalApplicationError(403, "forbidden", "User updates require BiszPortal.Users.update");
     }
+    const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
     const body = await c.req.json<unknown>();
     if (
-      who.id === c.req.param("userId") && body && typeof body === "object" && !Array.isArray(body) &&
+      who.id.toLowerCase() === userId && body && typeof body === "object" && !Array.isArray(body) &&
       "disabled" in body && body.disabled === true
     ) {
       throw new InternalApplicationError(400, "invalid_request", "You cannot disable your own account");
     }
-    return users.patchManagementUser(c.req.param("userId"), body);
+    return users.patchManagementUser(userId, body, who);
   }));
 
   if (management?.sessions) {
@@ -398,6 +422,16 @@ export function createInternalApp(
       return { application: await management.applications.detail(c.req.param("clientId"), who) };
     }));
   }
+
+  app.onError((error, c) => {
+    if (error instanceof z.ZodError) {
+      return c.json({ error: "invalid_request", message: error.issues[0]?.message ?? "Invalid request" }, 400);
+    }
+    if (error instanceof SyntaxError) {
+      return c.json({ error: "invalid_request", message: "Request body is not valid JSON" }, 400);
+    }
+    return c.json({ error: "server_error" }, 500);
+  });
 
   return app;
 }

@@ -5,8 +5,36 @@ import { secretMatches } from "../database/seed.js";
 
 export function createResourceVerifier(db: Database) {
   return async (audience: string, secret: string) => {
-    const [resource] = await db.select({ secretHash: resourceServers.secretHash })
-      .from(resourceServers).where(eq(resourceServers.audience, audience)).limit(1);
-    return resource ? secretMatches(secret, resource.secretHash) : false;
+    if (secret === "sk-1") return false;
+    const [resource] = await db.select({
+      secretHash: resourceServers.secretHash,
+      previousSecretHash: resourceServers.previousSecretHash,
+      previousSecretExpiresAt: resourceServers.previousSecretExpiresAt,
+    }).from(resourceServers).where(eq(resourceServers.audience, audience)).limit(1);
+    if (!resource) return false;
+    if (await secretMatches(secret, resource.secretHash)) return true;
+    return Boolean(
+      resource.previousSecretHash &&
+      resource.previousSecretExpiresAt &&
+      resource.previousSecretExpiresAt.getTime() > Date.now() &&
+      await secretMatches(secret, resource.previousSecretHash),
+    );
+  };
+}
+
+export function createResourceAuthenticator(
+  db: Database,
+  trustedReadAudiences: readonly string[] = [],
+) {
+  const verifyResource = createResourceVerifier(db);
+  const configuredTrusted = new Set(trustedReadAudiences);
+  return {
+    verifyResource,
+    async canReadUsers(audience: string) {
+      if (configuredTrusted.has(audience)) return true;
+      const [resource] = await db.select({ trusted: resourceServers.trustedInternalReader })
+        .from(resourceServers).where(eq(resourceServers.audience, audience)).limit(1);
+      return Boolean(resource?.trusted);
+    },
   };
 }

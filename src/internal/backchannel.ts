@@ -3,6 +3,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { and, eq, gt, isNull, lt, sql } from "drizzle-orm";
 import type { Database } from "../database/client.js";
 import { backchannelVerifications } from "../database/schema.js";
+import { safeFetch } from "../security/outbound.js";
+import { getOutboundPolicyFromEnv } from "../security/outbound-policy.js";
 
 const lateCallbackWindowMs = 60_000;
 const verificationTimeoutMs = 10_000;
@@ -21,12 +23,12 @@ export function createBackchannelVerifier(db: Database, timeoutMs = verification
     try {
       let response: Response;
       try {
-        response = await fetch(url, {
+        response = await safeFetch(url, {
           method: "POST",
           body: new URLSearchParams({ action: "test", nonce, challenge }),
           redirect: "error",
           signal,
-        });
+        }, { ...getOutboundPolicyFromEnv(), timeoutMs: Math.max(1, expiresAt.getTime() - Date.now()), maxBytes: 1024 });
       } catch {
         return signal.aborted ? "timeout" : "rejected";
       }

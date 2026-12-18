@@ -1,9 +1,12 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { readFile } from "node:fs/promises";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { renderErrorPage } from "@basis/schema/error-page";
 import { serveStatic } from "@hono/node-server/serve-static";
 import { decodeJwt, decodeProtectedHeader } from "jose";
 import { deleteCookie, getCookie, setCookie } from "hono/cookie";
+import { bodyLimit } from "hono/body-limit";
 import { Hono, type Context, type MiddlewareHandler } from "hono";
 import { secureHeaders } from "hono/secure-headers";
 import {
@@ -26,16 +29,25 @@ import {
 import { clientIp, rateLimit, RateLimiter } from "./middleware/rateLimit.js";
 import { log } from "./log.js";
 import { pkceChallenge, randomToken } from "./oauth/crypto.js";
-import { serverIdentity } from "./serverIdentity.js";
+import { isRasterContentType } from "./security/images.js";
 
 const SSO_COOKIE = "basis_sso";
 const INTERACTION_COOKIE = "basis_bridge_id";
 const ERROR_COOKIE = "basis_bridge_error";
 const DEVELOPMENT_DEMO_COOKIE = "basis_dev_demo";
+const webDistRoot = fileURLToPath(new URL("../web/dist", import.meta.url));
+let cachedIndexHtml: Promise<string> | undefined;
+function loadIndexHtml() {
+  cachedIndexHtml ??= readFile(join(webDistRoot, "index.html"), "utf8");
+  return cachedIndexHtml;
+}
 
 function renderBrowserErrorPage(error: NonNullable<Parameters<typeof renderErrorPage>[0]>) {
-  // The shared template also logs the payload to the console.
-  return renderErrorPage(error).replace(` (${error.code})</h1>`, "</h1>");
+  // The shared template logs the payload with an inline script; this service
+  // omits that script so a strict script-src CSP can be enforced.
+  return renderErrorPage(error)
+    .replace(` (${error.code})</h1>`, "</h1>")
+    .replace(/<script>[\s\S]*?<\/script>/g, "");
 }
 
 function escapeHtml(value: string) {
@@ -237,7 +249,38 @@ export function createApp(
   };
 
   const limiter = new RateLimiter({ windowMs: 60_000, max: 120 });
-  const limitKey = (c: Context) => `${c.req.path}:${clientIp(c)}`;
+  const trustedProxyCidrs = config.trustedProxyCidrs ?? ["127.0.0.1/8", "::1/128"];
+  const limitKey = (label: string) => (c: Context) =>
+    `${label}:${clientIp(c, undefined, trustedProxyCidrs)}`;
+  const bodyGuard = (maxSize: number) => bodyLimit({
+    maxSize,
+    onError: (c) => c.json({ error: "payload_too_large", error_description: "Request body is too large" }, 413),
+  });
+  const features = config.features ?? {
+    passkeys: false,
+    recoveryCodes: false,
+    preprovisioning: false,
+    accountCenter: false,
+    stepUp: false,
+    federation: false,
+    dpop: false,
+    par: false,
+    jar: false,
+    clientAssertions: false,
+    introspection: false,
+  };
+  const csp = [
+    "default-src 'self'",
+    "script-src 'self'",
+    "style-src 'self' 'unsafe-inline'",
+    "img-src 'self' data:",
+    "font-src 'self'",
+    `connect-src 'self'${config.environment === "development" ? " ws://localhost:* http://localhost:*" : ""}`,
+    "object-src 'none'",
+    "base-uri 'self'",
+    "form-action 'self'",
+    "frame-ancestors 'none'",
+  ].join("; ");
 
   const allowedOrigins = (process.env.CORS_ALLOWED_ORIGINS ?? "")
     .split(",")
@@ -261,12 +304,20 @@ export function createApp(
     c.header("Cross-Origin-Resource-Policy", "same-site");
   });
   app.use("*", secureHeaders());
+  app.use("*", async (c, next) => {
+    await next();
+    c.header("Content-Security-Policy", csp);
+    c.header("X-Frame-Options", "DENY");
+    c.header("Referrer-Policy", "no-referrer");
+    c.header("Permissions-Policy", "camera=(), microphone=(), geolocation=(), payment=()");
+  });
+  app.use("/oauth/*", async (c, next) => {
+    if (!["/oauth/jwks"].includes(c.req.path)) c.header("Cache-Control", "no-store");
+    await next();
+  });
   app.get("/health", (c) => {
     c.header("Cache-Control", "no-store");
-    return c.json({
-      status: "ok",
-      ...serverIdentity(config.environment, config.databaseUrl),
-    });
+    return c.json({ status: "ok" });
   });
 
   app.get("/", async (c) => {
@@ -352,7 +403,7 @@ export function createApp(
 
   app.get("/api/me", async (c) => {
     const current = await currentSession(c);
-    if (!current) return c.json({ error: "unauthorized" }, 401);
+    if (!current || current.user.disabled) return c.json({ error: "unauthorized" }, 401);
     const { session, user } = current;
     c.header("Cache-Control", "no-store");
     return c.json({
@@ -361,18 +412,26 @@ export function createApp(
       name: user.displayName,
       email: user.email,
       loginExpiresAt: session.expiresAt.toISOString(),
-      picture: user.picture && user.pictureContentType ? `/api/picture/${user.id}` : null,
+      picture: user.picture && user.pictureContentType && isRasterContentType(user.pictureContentType)
+        ? `/api/picture/${user.id}`
+        : null,
     });
   });
 
   app.get("/api/picture/:userId", async (c) => {
     const userId = c.req.param("userId");
     const user = await identity.findUser(userId);
-    if (!user?.picture || !user.pictureContentType) {
+    if (
+      !user?.picture ||
+      !user.pictureContentType ||
+      !isRasterContentType(user.pictureContentType)
+    ) {
       return c.json({ error: "not_found" }, 404);
     }
     c.header("Cache-Control", "public, max-age=300");
     c.header("Content-Type", user.pictureContentType);
+    c.header("Content-Disposition", 'inline; filename="picture"');
+    c.header("Content-Security-Policy", "default-src 'none'; sandbox");
     return c.body(new Uint8Array(user.picture));
   });
 
@@ -388,13 +447,19 @@ export function createApp(
     c.header("Cache-Control", "public, max-age=300, stale-while-revalidate=300");
     return c.json(keys.publicJwks);
   });
-  app.use("/oauth/token", rateLimit(limiter, limitKey));
-  app.use("/oauth/revoke", rateLimit(limiter, limitKey));
-  app.use("/oauth/authorize", rateLimit(limiter, limitKey));
-  app.use("/oauth/interaction/:uid/consent", rateLimit(limiter, limitKey));
-  app.use("/oauth/callback/microsoft", rateLimit(limiter, limitKey));
-  app.use("/oauth/clients/:clientId", rateLimit(limiter, limitKey));
-  app.use("/api/me", rateLimit(limiter, limitKey));
+  const authBodyLimit = bodyGuard(64 * 1024);
+  app.use("/oauth/token", authBodyLimit, rateLimit(limiter, limitKey("token")));
+  app.use("/oauth/revoke", authBodyLimit, rateLimit(limiter, limitKey("revoke")));
+  app.use("/oauth/authorize", rateLimit(limiter, limitKey("authorize")));
+  app.use("/oauth/interaction/:uid/consent", authBodyLimit, rateLimit(limiter, limitKey("consent")));
+  app.use("/oauth/callback/microsoft", rateLimit(limiter, limitKey("microsoft-callback")));
+  app.use("/oauth/upstream/microsoft", rateLimit(limiter, limitKey("microsoft-upstream")));
+  app.use("/oauth/interaction", rateLimit(limiter, limitKey("interaction")));
+  app.use("/oauth/clients/:clientId", rateLimit(limiter, limitKey("client-info")));
+  app.use("/oauth/userinfo", rateLimit(limiter, limitKey("userinfo")));
+  app.use("/oauth/logout", rateLimit(limiter, limitKey("logout")));
+  app.use("/api/me", rateLimit(limiter, limitKey("me")));
+  app.use("/api/picture/:userId", rateLimit(limiter, limitKey("picture")));
   if (allowedOrigins.length > 0) {
     app.use("/oauth/token", corsMiddleware(allowedOrigins));
     app.use("/oauth/userinfo", corsMiddleware(allowedOrigins));
@@ -423,18 +488,18 @@ export function createApp(
       try {
         const request = await oauth.getAuthorization(interactionToken);
         if (request.initialUri === initialUri) {
-          return c.html(await readFile("./web/dist/index.html", "utf8"));
+          return c.html(await loadIndexHtml());
         }
         deleteCookie(c, INTERACTION_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
         deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
       } catch (error) {
         if (!(error instanceof OAuthError)) throw error;
         deleteCookie(c, INTERACTION_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
-        if (bridgeError) return c.html(await readFile("./web/dist/index.html", "utf8"));
+        if (bridgeError) return c.html(await loadIndexHtml());
         deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
       }
     } else if (bridgeError) {
-      return c.html(await readFile("./web/dist/index.html", "utf8"));
+      return c.html(await loadIndexHtml());
     } else {
       deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
     }
@@ -463,7 +528,7 @@ export function createApp(
         path: "/oauth",
         maxAge: 10 * 60,
       });
-      return c.html(await readFile("./web/dist/index.html", "utf8"));
+      return c.html(await loadIndexHtml());
     }
 
     setCookie(c, INTERACTION_COOKIE, started.interactionToken, {
@@ -472,7 +537,7 @@ export function createApp(
       maxAge: 10 * 60,
     });
 
-    return c.html(await readFile("./web/dist/index.html", "utf8"));
+    return c.html(await loadIndexHtml());
   });
 
   app.get("/oauth/interaction", async (c) => {
@@ -617,14 +682,30 @@ export function createApp(
   });
 
   const logout = async (c: Context) => {
+    if (c.req.method === "POST") {
+      const origin = c.req.header("origin");
+      const site = c.req.header("sec-fetch-site");
+      const issuerOrigin = new URL(config.issuer).origin;
+      if (
+        (origin && origin !== issuerOrigin) ||
+        (site && site !== "same-origin" && site !== "none")
+      ) {
+        return c.json({ error: "forbidden", error_description: "Cross-site logout is not allowed" }, 403);
+      }
+    }
     await sessions.destroy(getCookie(c, SSO_COOKIE));
     deleteCookie(c, SSO_COOKIE, deleteCookieOptions);
     const interactionToken = getCookie(c, INTERACTION_COOKIE);
     let redirectTo = "/oauth/authorize";
     if (interactionToken) {
-      const request = await oauth.getAuthorization(interactionToken);
-      await oauth.clearInteractionUser(request.id);
-      redirectTo = request.initialUri;
+      try {
+        const request = await oauth.getAuthorization(interactionToken);
+        await oauth.clearInteractionUser(request.id);
+        redirectTo = request.initialUri;
+      } catch {
+        deleteCookie(c, INTERACTION_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
+        deleteCookie(c, ERROR_COOKIE, { ...deleteCookieOptions, path: "/oauth" });
+      }
     }
     if (c.req.header("accept")?.includes("application/json")) return c.json({});
     return c.redirect(redirectTo, 303);
@@ -633,9 +714,15 @@ export function createApp(
   app.post("/oauth/logout", logout);
 
   if (config.environment !== "test") {
-    app.use("/*", serveStatic({ root: "./web/dist" }));
+    app.use("/*", async (c, next) => {
+      if (c.req.path.split("/").some((segment) => segment.startsWith(".") && segment.length > 1)) {
+        return c.notFound();
+      }
+      await next();
+    });
+    app.use("/*", serveStatic({ root: webDistRoot }));
   }
-  const serveIndex = async (c: Context) => c.html(await readFile("./web/dist/index.html", "utf8"));
+  const serveIndex = async (c: Context) => c.html(await loadIndexHtml());
   app.notFound(async (c) => {
     if (acceptsHtml(c)) {
       return c.html(

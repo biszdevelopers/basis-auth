@@ -1,5 +1,5 @@
 import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify } from "jose";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resourceSchema, type AppConfig } from "../config.js";
 import type { Database } from "../database/client.js";
 import type { IdentityService } from "../identity.js";
@@ -7,6 +7,18 @@ import { createInternalApp } from "../internal/app.js";
 import type { InternalUserService } from "../internal/users.js";
 import { createKeyService } from "./keys.js";
 import { createLogoutService } from "./logout.js";
+import { safeFetch } from "../security/outbound.js";
+
+vi.mock("../security/outbound.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../security/outbound.js")>();
+  return { ...actual, safeFetch: vi.fn() };
+});
+
+const safeFetchMock = vi.mocked(safeFetch);
+
+beforeEach(() => {
+  safeFetchMock.mockReset();
+});
 
 const userId = "d2c3f635-527c-4c0a-bc1c-15d6af3f0946";
 const audience = "urn:basis:api:projects";
@@ -20,9 +32,29 @@ function logoutApp(resources: { uris: string[] }[], issueLogoutToken = vi.fn().m
     select: () => ({ from: () => ({ where: () => ({ limit }) }) }),
   } as unknown as Database;
   const users = { findUser: vi.fn().mockResolvedValue({ id: userId }) } as unknown as InternalUserService;
+  const outbox = {
+    dispatch: vi.fn(async (event: { userId: string; audience: string; jti: string }, uris: string[]) => {
+      const token = await (issueLogoutToken as (userId: string, audience: string, jti?: string) => Promise<string>)(
+        event.userId,
+        event.audience,
+        event.jti,
+      );
+      const body = new URLSearchParams({ logout_token: token });
+      const outcomes = await Promise.all(uris.map(async (target) => {
+        try {
+          const response = await safeFetchMock(target, { method: "POST", body, redirect: "error" }, {});
+          await response.body?.cancel();
+          return response.status === 200 || response.status === 204;
+        } catch {
+          return false;
+        }
+      }));
+      return { delivered: outcomes.some(Boolean), deliveredAny: outcomes.some(Boolean), attempted: outcomes.length };
+    }),
+  };
   const app = createInternalApp({
     verifyResource: async (id, secret) => id === audience && secret === internalToken,
-  }, users, undefined, createLogoutService(db, { issueLogoutToken }));
+  }, users, undefined, createLogoutService(db, { issueLogoutToken }, { outbox }));
   return { app, limit, issueLogoutToken };
 }
 
@@ -42,17 +74,15 @@ describe("internal back-channel logout", () => {
     const jwk = { ...await exportJWK(privateKey), kid: "test" };
     const keys = await createKeyService({ issuer, jwks: { keys: [jwk] } } as AppConfig, {} as IdentityService);
     const { app } = logoutApp([{ uris: [uri] }], vi.fn(keys.issueLogoutToken));
-    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
-    vi.stubGlobal("fetch", send);
+    safeFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
 
     expect((await requestLogout(app)).status).toBe(204);
-    expect(send).toHaveBeenCalledTimes(1);
-    const request = new Request(...send.mock.calls[0]!);
-    expect(request.url).toBe(uri);
-    expect(request.method).toBe("POST");
-    expect(request.redirect).toBe("error");
-    expect(request.headers.get("content-type")).toMatch(/^application\/x-www-form-urlencoded/);
-    const body = await request.formData();
+    expect(safeFetchMock).toHaveBeenCalledTimes(1);
+    const [target, init] = safeFetchMock.mock.calls[0]!;
+    expect(String(target)).toBe(uri);
+    expect(init).toMatchObject({ method: "POST", redirect: "error" });
+    expect(init?.body).toBeInstanceOf(URLSearchParams);
+    const body = init?.body as URLSearchParams;
     const { payload } = await jwtVerify(String(body.get("logout_token")), createLocalJWKSet(keys.publicJwks), {
       issuer, audience, typ: "logout+jwt", algorithms: ["RS256"],
       requiredClaims: ["sub", "exp", "iat", "jti", "events"],
@@ -68,12 +98,11 @@ describe("internal back-channel logout", () => {
   it("fans out the logout token to every configured webhook", async () => {
     const second = "https://projects.example.test/backup-logout";
     const { app } = logoutApp([{ uris: [uri, second] }]);
-    const send = vi.fn<typeof fetch>().mockResolvedValue(new Response(null, { status: 204 }));
-    vi.stubGlobal("fetch", send);
+    safeFetchMock.mockResolvedValue(new Response(null, { status: 204 }));
 
     expect((await requestLogout(app)).status).toBe(204);
-    expect(send).toHaveBeenCalledTimes(2);
-    expect(send.mock.calls.map(([target]) => String(target))).toEqual([uri, second]);
+    expect(safeFetchMock).toHaveBeenCalledTimes(2);
+    expect(safeFetchMock.mock.calls.map(([target]) => String(target))).toEqual([uri, second]);
   });
 
   it("requires the internal bearer token and a resource audience", async () => {
@@ -96,14 +125,13 @@ describe("internal back-channel logout", () => {
 
   it("reports receiver errors and network failures", async () => {
     const { app } = logoutApp([{ uris: [uri] }]);
-    const send = vi.fn<typeof fetch>()
+    safeFetchMock
       .mockResolvedValueOnce(new Response(null, { status: 400 }))
       .mockRejectedValueOnce(new Error("network failure"));
-    vi.stubGlobal("fetch", send);
 
     expect((await requestLogout(app)).status).toBe(502);
     expect((await requestLogout(app)).status).toBe(502);
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(safeFetchMock).toHaveBeenCalledTimes(2);
   });
 });
 

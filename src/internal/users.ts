@@ -1,3 +1,4 @@
+import { DelegatedPermissionSet, type Permission } from "@basis/schema/permissions";
 import { and, count, desc, eq, inArray, isNull, notInArray, sql } from "drizzle-orm";
 import type { Database } from "../database/client.js";
 import type { EmailDomainService } from "../database/emailDomains.js";
@@ -11,7 +12,9 @@ import {
   users,
 } from "../database/schema.js";
 import { deriveBasisStudentDetails } from "../identity.js";
+import { recordAccessTokenRevocation } from "../oauth/access-token-revocations.js";
 import { compactPermissionClauses } from "../permissions.js";
+import { normalizeRasterPicture } from "../security/images.js";
 
 const allowedFields = new Set(["displayName", "email", "disabled", "picture"]);
 const emailPattern = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -44,7 +47,7 @@ interface ManagementApplicationUpdate {
 export class InternalUserError extends Error {
   constructor(
     message: string,
-    readonly status: 400 | 404 | 409,
+    readonly status: 400 | 403 | 404 | 409,
     readonly code: string,
   ) {
     super(message);
@@ -143,6 +146,9 @@ function parsePatch(input: unknown): UserPatch {
           "invalid_request",
         );
       }
+      if (picture.data.length > 7 * 1024 * 1024) {
+        throw new InternalUserError("picture data must be valid base64 no larger than 5 MB", 400, "invalid_request");
+      }
       const bytes = Buffer.from(picture.data, "base64");
       if (!picture.data || bytes.length > 5 * 1024 * 1024 || bytes.toString("base64") !== picture.data.replace(/\s/g, "")) {
         throw new InternalUserError(
@@ -151,7 +157,11 @@ function parsePatch(input: unknown): UserPatch {
           "invalid_request",
         );
       }
-      patch.picture = { data: picture.data, contentType: picture.contentType };
+      const normalized = normalizeRasterPicture({ data: bytes, contentType: picture.contentType });
+      if (!normalized.ok) {
+        throw new InternalUserError(`picture is invalid: ${normalized.reason}`, 400, "invalid_request");
+      }
+      patch.picture = { data: normalized.data.toString("base64"), contentType: normalized.contentType };
     }
   }
   return patch;
@@ -173,7 +183,40 @@ function parsePagination(input: { page?: string; pageSize?: string }): UserPageI
   return { page, pageSize };
 }
 
-export function createInternalUserService(db: Database, emailDomains: EmailDomainService) {
+async function revokeSessionsForDisabledUser(
+  tx: Pick<Database, "select" | "update" | "delete" | "insert">,
+  userId: string,
+  disabledAt: Date,
+  graceSeconds: number,
+) {
+  const active = await tx.select({
+    jti: authorizationSessions.accessTokenJti,
+    resource: authorizationSessions.resource,
+    expiresAt: authorizationSessions.accessTokenExpiresAt,
+  }).from(authorizationSessions).where(and(
+    eq(authorizationSessions.userId, userId),
+    isNull(authorizationSessions.revokedAt),
+  ));
+  await tx.delete(authSessions).where(eq(authSessions.userId, userId));
+  await tx.update(authorizationSessions)
+    .set({ revokedAt: disabledAt })
+    .where(and(eq(authorizationSessions.userId, userId), isNull(authorizationSessions.revokedAt)));
+  for (const session of active) {
+    if (!session.jti) continue;
+    await recordAccessTokenRevocation(tx, {
+      jti: session.jti,
+      audience: session.resource,
+      expiresAt: session.expiresAt,
+    }, graceSeconds);
+  }
+}
+
+export function createInternalUserService(
+  db: Database,
+  emailDomains: EmailDomainService,
+  options: { accessTokenRevocationGraceSeconds?: number } = {},
+) {
+  const revocationGraceSeconds = options.accessTokenRevocationGraceSeconds ?? 0;
   async function listUsers(input: UserPageInput) {
     const offset = (input.page - 1) * input.pageSize;
     const [pageUsers, [summary]] = await Promise.all([
@@ -256,7 +299,7 @@ export function createInternalUserService(db: Database, emailDomains: EmailDomai
     }
 
     const disabledAt = patch.disabled === true ? new Date() : undefined;
-    if (patch.disabled !== undefined) values.tokensValidAfter = disabledAt ?? null;
+    if (patch.disabled === true) values.tokensValidAfter = disabledAt!;
     let found = false;
     await db.transaction(async (transaction) => {
       const updated = await transaction
@@ -266,11 +309,7 @@ export function createInternalUserService(db: Database, emailDomains: EmailDomai
         .returning({ id: users.id });
       found = updated.length > 0;
       if (!found || !disabledAt) return;
-      await transaction.delete(authSessions).where(eq(authSessions.userId, userId));
-      await transaction
-        .update(authorizationSessions)
-        .set({ revokedAt: disabledAt })
-        .where(and(eq(authorizationSessions.userId, userId), isNull(authorizationSessions.revokedAt)));
+      await revokeSessionsForDisabledUser(transaction, userId, disabledAt, revocationGraceSeconds);
     });
     if (!found) throw new InternalUserError("User not found", 404, "user_not_found");
     return (await findUser(userId))!;
@@ -321,7 +360,11 @@ export function createInternalUserService(db: Database, emailDomains: EmailDomai
     return { user: { ...user, applications } };
   }
 
-  async function patchManagementUser(userId: string, input: unknown) {
+  async function patchManagementUser(
+    userId: string,
+    input: unknown,
+    actor?: { id: string; permissions: readonly string[] },
+  ) {
     validateUserId(userId);
     const { patch, applications } = parseManagementPatch(input);
     const values: Partial<typeof users.$inferInsert> = { updatedAt: new Date() };
@@ -339,15 +382,14 @@ export function createInternalUserService(db: Database, emailDomains: EmailDomai
       values.pictureContentType = patch.picture?.contentType ?? null;
     }
     const disabledAt = patch.disabled === true ? new Date() : undefined;
-    if (patch.disabled !== undefined) values.tokensValidAfter = disabledAt ?? null;
+    if (patch.disabled === true) values.tokensValidAfter = disabledAt!;
+    const actorPermissions = actor ? new DelegatedPermissionSet(actor.permissions) : undefined;
 
     await db.transaction(async (tx) => {
       const updated = await tx.update(users).set(values).where(eq(users.id, userId)).returning({ id: users.id });
       if (!updated.length) throw new InternalUserError("User not found", 404, "user_not_found");
       if (disabledAt) {
-        await tx.delete(authSessions).where(eq(authSessions.userId, userId));
-        await tx.update(authorizationSessions).set({ revokedAt: disabledAt })
-          .where(and(eq(authorizationSessions.userId, userId), isNull(authorizationSessions.revokedAt)));
+        await revokeSessionsForDisabledUser(tx, userId, disabledAt, revocationGraceSeconds);
       }
 
       for (const update of applications) {
@@ -380,6 +422,17 @@ export function createInternalUserService(db: Database, emailDomains: EmailDomai
             400,
             "invalid_permission",
           );
+        }
+        if (actorPermissions) {
+          for (const clause of clauses) {
+            if (!actorPermissions.has(clause as Permission)) {
+              throw new InternalUserError(
+                "You cannot grant permissions that you do not hold",
+                403,
+                "forbidden",
+              );
+            }
+          }
         }
         await tx.delete(userPermissions).where(and(
           eq(userPermissions.userId, userId),

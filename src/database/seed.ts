@@ -1,6 +1,6 @@
-import { promisify } from "node:util";
-import { randomBytes, scrypt as scryptCallback, timingSafeEqual } from "node:crypto";
-import { and, eq, inArray, notInArray, sql } from "drizzle-orm";
+import { randomBytes } from "node:crypto";
+import { and, eq, inArray, notInArray, or, sql } from "drizzle-orm";
+import { hashSecret, verifySecret } from "../security/secret-hash.js";
 import type { ClientSeed, PermissionDefinitions, ResourceSeed } from "../config.js";
 import { configuredLogoutUris } from "../config.js";
 import type { Database } from "./client.js";
@@ -8,8 +8,10 @@ import { replaceResourceScopes } from "./resource-scopes.js";
 import { defaultPermissions, oidcClientOrganizations, oidcClients, oidcPermissions, organizations, resourceServers, users } from "./schema.js";
 import { portalScopedDefaults, portalScopedDefinitions, retiredPortalPermissions } from "../internal/portal-permissions.js";
 
-const scrypt = promisify(scryptCallback);
 const defaultClientOwnerId = "c6ba1588-03bb-4c61-a4e1-3c7c82e919b5";
+export const LEGACY_BOOTSTRAP_RESOURCE_HASH =
+  "scrypt:QVKYqX9NmjkoFbUQPnvCFQ:n1YzbC-n4aSwmrru5PNimc4UcGexLBVVGssdT3ivK7BljJs3dZUBQq6BMEPDT74ycM_7W_QCF6_bPFuN9YMvxg";
+export const LEGACY_BOOTSTRAP_RESOURCE_SECRET = "sk-1";
 
 export interface ClientOwner {
   id: string;
@@ -17,9 +19,7 @@ export interface ClientOwner {
 }
 
 export async function hashClientSecret(secret: string): Promise<string> {
-  const salt = randomBytes(16);
-  const digest = (await scrypt(secret, salt, 64)) as Buffer;
-  return `scrypt:${salt.toString("base64url")}:${digest.toString("base64url")}`;
+  return hashSecret(secret);
 }
 
 export function generateSecret() {
@@ -31,15 +31,9 @@ export function hashNewResourceSecret() {
 }
 
 export async function secretMatches(secret: string, encoded: string | null): Promise<boolean> {
-  if (!encoded) return false;
-  const [algorithm, saltValue, digestValue] = encoded.split(":");
-  if (algorithm !== "scrypt" || !saltValue || !digestValue) return false;
-  const salt = Buffer.from(saltValue, "base64url");
-  const expected = Buffer.from(digestValue, "base64url");
-  if (salt.length < 8 || salt.length > 64) return false;
-  if (expected.length < 32 || expected.length > 64) return false;
-  const actual = (await scrypt(secret, salt, expected.length)) as Buffer;
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  if (secret === LEGACY_BOOTSTRAP_RESOURCE_SECRET) return false;
+  if (!encoded || encoded === LEGACY_BOOTSTRAP_RESOURCE_HASH) return false;
+  return verifySecret(secret, encoded);
 }
 
 export interface StoredClientMetadata extends Record<string, unknown> {
@@ -92,11 +86,31 @@ export async function syncPermissionCatalog(
   });
 }
 
+export async function assertNoLegacyBootstrapSecrets(db: Database): Promise<void> {
+  const legacy = await db.select({ audience: resourceServers.audience })
+    .from(resourceServers)
+    .where(or(
+      eq(resourceServers.secretHash, LEGACY_BOOTSTRAP_RESOURCE_HASH),
+      eq(resourceServers.previousSecretHash, LEGACY_BOOTSTRAP_RESOURCE_HASH),
+    ))
+    .limit(1);
+  if (legacy.length) {
+    throw new Error(
+      `Resource "${legacy[0]!.audience}" still uses the retired bootstrap secret sk-1. ` +
+      "Rotate it with `bun run resources:rotate-secret '<audience>'` before starting this version.",
+    );
+  }
+}
+
 export async function seedConfiguration(
   db: Database,
   clients: ClientSeed[],
   resources: ResourceSeed[],
-  portal?: { clientId: string; resourceRootUserId?: string },
+  portal?: {
+    clientId: string;
+    resourceRootUserId?: string;
+    trustedResourceAudiences?: readonly string[];
+  },
 ): Promise<void> {
   const [root] = portal?.resourceRootUserId
     ? await db.select({ id: users.id }).from(users).where(eq(users.id, portal.resourceRootUserId)).limit(1)
@@ -105,7 +119,10 @@ export async function seedConfiguration(
     const configuredUris = configuredLogoutUris(resource);
     const settings = {
       name: resource.name ?? resource.audience,
-      ...(configuredUris === undefined ? {} : { backchannelLogoutUris: configuredUris }),
+      trustedInternalReader: true,
+      ...(configuredUris !== undefined && configuredUris.length === 0
+        ? { backchannelLogoutUris: [] }
+        : {}),
     };
     const secretHash = await hashNewResourceSecret();
     await db.transaction(async (tx) => {
@@ -114,7 +131,7 @@ export async function seedConfiguration(
           audience: resource.audience,
           createdBy: root?.id,
           secretHash,
-          backchannelLogoutUris: configuredUris ?? [],
+          backchannelLogoutUris: [],
           ...settings,
         })
         .onConflictDoUpdate({
@@ -123,6 +140,11 @@ export async function seedConfiguration(
         });
       await replaceResourceScopes(tx, resource.audience, resource.scopes);
     });
+  }
+  if (portal?.trustedResourceAudiences?.length) {
+    await db.update(resourceServers)
+      .set({ trustedInternalReader: true, updatedAt: new Date() })
+      .where(inArray(resourceServers.audience, [...portal.trustedResourceAudiences]));
   }
 
   for (const client of clients) {
@@ -140,6 +162,7 @@ export async function seedConfiguration(
       .from(oidcClients)
       .where(eq(oidcClients.clientId, client.clientId))
       .limit(1);
+    const persistedSecretHash = existing?.secretHash ?? null;
     const existingMetadata = existing?.metadata as Partial<StoredClientMetadata> | undefined;
     const metadata: StoredClientMetadata = {
       name: client.name ?? client.clientId,
@@ -152,11 +175,9 @@ export async function seedConfiguration(
       ),
       ...(existingMetadata?.disabled === true ? { disabled: true } : {}),
     };
-    const secretHash = client.clientSecret
-      ? (await secretMatches(client.clientSecret, existing?.secretHash ?? null))
-        ? existing!.secretHash
-        : await hashClientSecret(client.clientSecret)
-      : null;
+    const secretHash = client.public
+      ? null
+      : persistedSecretHash ?? await hashClientSecret(client.clientSecret!);
 
     await db
       .insert(oidcClients)

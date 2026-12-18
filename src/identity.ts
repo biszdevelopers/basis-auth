@@ -49,14 +49,21 @@ export function createIdentityService(
   bootstrapGrants: BootstrapPermissionGrant[],
 ) {
   async function permissionsFor(userId: string, applicationId: string, database: Pick<Database, "select"> = db): Promise<string[]> {
-    const grants = await database
-      .select({ permission: userPermissions.permission })
-      .from(userPermissions)
-      .where(and(
-        eq(userPermissions.userId, userId),
-        eq(userPermissions.applicationId, applicationId),
-      ));
-    return [...new Set(grants.map((row) => row.permission))].sort();
+    const [grants, definitions] = await Promise.all([
+      database
+        .select({ permission: userPermissions.permission })
+        .from(userPermissions)
+        .where(and(
+          eq(userPermissions.userId, userId),
+          eq(userPermissions.applicationId, applicationId),
+        )),
+      database
+        .select({ permission: oidcPermissions.permission, description: oidcPermissions.description })
+        .from(oidcPermissions)
+        .where(eq(oidcPermissions.clientId, applicationId)),
+    ]);
+    if (!definitions.length) return [];
+    return [...new Set(prunePermissionClauses(grants.map((row) => row.permission), definitions))].sort();
   }
 
   async function registerApplicationLogin(userId: string, applicationId: string, database: Pick<Database, "transaction"> = db): Promise<void> {
