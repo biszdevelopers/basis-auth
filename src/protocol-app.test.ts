@@ -74,6 +74,31 @@ describe("production configuration validation", () => {
     }))).rejects.toThrow("DATABASE_URL must enable TLS");
   });
 
+  it("validates optional federation provider configuration", async () => {
+    const provider = {
+      id: "backup-idp",
+      name: "Backup IdP",
+      issuer: "https://idp.example.test",
+      clientId: "client",
+      clientSecret: "a-strong-federation-secret-value",
+      scopes: "openid profile email",
+      autoProvision: true,
+    };
+    const configured = await loadConfig(productionEnv({
+      FEDERATION_PROVIDERS_JSON: JSON.stringify([provider]),
+    }));
+    expect(configured.federationProviders).toEqual([provider]);
+    await expect(loadConfig(productionEnv({
+      FEDERATION_PROVIDERS_JSON: JSON.stringify([{ ...provider, issuer: "http://idp.example.test" }]),
+    }))).rejects.toThrow("HTTPS issuer");
+    await expect(loadConfig(productionEnv({
+      FEDERATION_PROVIDERS_JSON: JSON.stringify([provider, provider]),
+    }))).rejects.toThrow("unique provider IDs");
+    await expect(loadConfig(productionEnv({
+      FEDERATION_PROVIDERS_JSON: JSON.stringify([{ ...provider, scopes: "profile email" }]),
+    }))).rejects.toThrow("openid scope");
+  });
+
   it("parses opt-in feature flags and proxy allowlists", async () => {
     const config = await loadConfig(productionEnv({
       FEATURE_PASSKEYS: "true",
