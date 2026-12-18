@@ -240,11 +240,14 @@ Rules that break integrations most often:
 - Removing seed entries does not delete database rows. Remove the client or
   resource first, then remove its seed entry.
 - Client secret hashing uses versioned HMAC-SHA-256 derived from
-  `OIDC_COOKIE_KEYS`; legacy scrypt hashes are accepted and lazily upgraded.
-  Changing `clientSecret` in `OIDC_CLIENTS_JSON` for an existing client does
-  not rotate the stored secret, and startup seeding preserves rotated secrets.
-  Rotate through the management portal/API (24-hour previous-secret overlap by
-  default) or the CLI rotation (immediate replacement).
+  `OIDC_COOKIE_KEYS`; legacy scrypt hashes and hashes made with a rotated-away
+  cookie key are accepted and rehashed to the active key after a successful
+  authentication. Keep old cookie keys configured until stored secrets and
+  retained audit events from those keys no longer need verification. Changing
+  `clientSecret` in `OIDC_CLIENTS_JSON` for an existing client does not rotate
+  the stored secret, and startup seeding preserves rotated secrets. Rotate
+  through the management portal/API (24-hour previous-secret overlap by default)
+  or the CLI rotation (immediate replacement).
 - Production rejects placeholder or example client secrets and requires
   `BASIS_RESOURCE_ROOT_USER_ID` so seeded records have an explicit owner.
 
@@ -313,11 +316,13 @@ client has exactly one registered resource. Include `offline_access` only when
 you need a refresh token.
 
 Optional parameters: `prompt=login` forces fresh authentication; `prompt=none`
-returns `login_required` or `consent_required` when interaction would be needed;
-`max_age` (non-negative integer seconds) forces reauthentication if the session
-is older; `login_hint` is stored, returned by `/oauth/interaction`, and
-forwarded to Microsoft as `login_hint` when upstream login starts. Unknown
-`prompt` tokens are ignored.
+returns `login_required` or `consent_required` when interaction would be needed
+and otherwise completes silently with a `302` redirect carrying `code` and
+`state`; `prompt=none` cannot be combined with other prompt values. `max_age`
+(non-negative integer seconds) forces reauthentication if the session is older;
+`login_hint` is stored, returned by `/oauth/interaction`, and forwarded to
+Microsoft as `login_hint` when upstream login starts. Unknown `prompt` tokens
+are ignored.
 
 ### 4.3 Handle the callback
 
@@ -439,15 +444,17 @@ enabled on the issuer:
   `Cache-Control: no-store`. DPoP-bound tokens report `token_type=DPoP` and
   `cnf`.
 
-Logout: `GET /oauth/logout` works for compatibility; `POST /oauth/logout` is
-also supported and requires same-origin requests (`Origin` absent or equal to
-the issuer origin, and `Sec-Fetch-Site` absent or `same-origin`/`none`).
-Standard `post_logout_redirect_uri` requires a valid `id_token_hint`; optional
-`state` is appended, and optional `client_id` must match the token audience.
-The requested URI must be registered in the client's `postLogoutRedirectUris`
-(or `redirectUris` when that field is absent); invalid input returns `400`
-without destroying the session. Successful logout clears the `basis_sso` cookie
-and interaction user and does not sign out of Microsoft.
+Logout: `GET /oauth/logout` works for same-site or headerless compatible
+requests; `POST /oauth/logout` requires browser origin evidence (`Origin` equal
+to the issuer origin, or `Sec-Fetch-Site` equal to `same-origin`/`none`).
+Cross-site GET logout requires a valid `id_token_hint` whose `sub` matches the
+current SSO session user, if a session exists. Standard
+`post_logout_redirect_uri` requires a valid `id_token_hint`; optional `state` is
+appended, and optional `client_id` must match the token audience. The requested
+URI must be registered in the client's `postLogoutRedirectUris` (or
+`redirectUris` when that field is absent); invalid input returns `400` without
+destroying the session. Successful logout clears the `basis_sso` cookie and
+interaction user and does not sign out of Microsoft.
 
 ## 5. Backchannel logout and revocation receiver
 
@@ -844,13 +851,15 @@ Run against the target issuer before declaring the integration done:
       most 600 seconds.
 - [ ] With a valid backchannel URL, access tokens use up to the configured
       lifetime (default 60 minutes), and `expires_in` matches `exp - iat`.
-- [ ] `prompt=none` returns `login_required` or `consent_required` when
-      interaction is required; `max_age` forces reauthentication when exceeded;
-      `login_hint` is echoed by `/oauth/interaction` and forwarded upstream.
+- [ ] `prompt=none` completes silently with a redirect when no interaction is
+      needed and returns `login_required` or `consent_required` otherwise;
+      `max_age` forces reauthentication when exceeded; `login_hint` is echoed
+      by `/oauth/interaction` and forwarded upstream.
 - [ ] Optional `post_logout_redirect_uri` requires a valid `id_token_hint` and
       a URI registered in `postLogoutRedirectUris` (or `redirectUris`);
       unregistered values return `400` without ending the session. POST logout
-      rejects cross-site requests; GET logout remains compatible.
+      rejects missing or cross-site origin evidence; cross-site GET logout
+      requires an `id_token_hint` bound to the current session subject.
 
 For resources with a backchannel receiver:
 
