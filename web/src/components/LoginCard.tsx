@@ -46,10 +46,24 @@ export interface AuthorizeSession {
       microsoftConfigured: boolean,
       passkeysEnabled?: boolean,
       recoveryCodesEnabled?: boolean,
+      accountCenterEnabled?: boolean,
+      loginHint?: string | null;
 };
 
 function showAcceptedLoginTypes() {
     return<></>;
+}
+
+function assignSafeRedirect(value: string) {
+    try {
+        const target = new URL(value, window.location.origin);
+        if (target.username || target.password) return false;
+        if (target.protocol !== "https:" && target.protocol !== "http:") return false;
+        window.location.assign(target.toString());
+        return true;
+    } catch {
+        return false;
+    }
 }
 
 export function LoginCard({
@@ -104,7 +118,9 @@ export function LoginCard({
             ) {
                 throw new Error("Microsoft login did not return a redirect");
             }
-            window.location.assign(body.redirectTo);
+            if (!assignSafeRedirect(body.redirectTo)) {
+                throw new Error("Login flow returned an unsafe redirect");
+            }
         } catch {
             toast({
                 title: "Could not start Microsoft login",
@@ -163,7 +179,9 @@ export function LoginCard({
             ) {
                 throw new Error("Consent did not return a redirect");
             }
-            window.location.assign(body.redirectTo);
+            if (!assignSafeRedirect(body.redirectTo)) {
+                throw new Error("Login flow returned an unsafe redirect");
+            }
         } catch {
             toast({
                 title: "Could not save your choice",
@@ -267,6 +285,9 @@ export function LoginCard({
                             Sign in with a passkey</> : <Spinner></Spinner>}
                         </Button>
                         )}
+                        {stat.login?.accountCenterEnabled && (
+                        <a href="/account" className="text-xs text-primary hover:underline">Manage passkeys and account security</a>
+                        )}
                         <div className="flex flex-row items-center mt-1">
                             <Building className="size-4 text-muted-foreground mr-1" />
                             {firstPartyOnly ? <><Label className="text-muted-foreground text-xs">A&nbsp;</Label>
@@ -281,8 +302,8 @@ export function LoginCard({
                                 <HoverCardContent>
                                     <Label>Must be one of the following:</Label>
                                     <div className="flex flex-col gap-1 mt-3">
-                                        <Label><a href="https://basischina.com" target="_blank" className="text-primary">basischina.com</a></Label>
-                                        <Label><a href="https://basis-global.com" target="_blank" className="text-primary">basis-global.com</a></Label>
+                                        <Label><a href="https://basischina.com" target="_blank" rel="noopener noreferrer" className="text-primary">basischina.com</a></Label>
+                                        <Label><a href="https://basis-global.com" target="_blank" rel="noopener noreferrer" className="text-primary">basis-global.com</a></Label>
                                     </div>
                                 </HoverCardContent>
                             </HoverCard>
@@ -340,7 +361,7 @@ export function LoginCard({
                     
 
                     <div className="hover:underline underline-offset-2 flex gap-1 cursor-pointer text-devconnect items-center">
-                        <a className="text-xs" href={"https://bisz.dev/DevConnectAbuse?ref=" + (client?.id ?? "") } target="_blank">Report Abuse</a>
+                        <a className="text-xs" href={"https://bisz.dev/DevConnectAbuse?ref=" + encodeURIComponent(client?.id ?? "")} target="_blank" rel="noopener noreferrer">Report Abuse</a>
                         <ExternalLink className="size-3"></ExternalLink>
                     </div>
                     
@@ -369,7 +390,7 @@ export function LoginCard({
                                 permit to bypass school regulations and rules.
                             </p>
                             <div className="flex items-center gap-1"> 
-                                <a href="https://bisz.dev/DevConnectFAQ" target="_blank" className="hover:underline underline-offset-2 text-devconnect">Find out more about DevConnect </a>
+                                <a href="https://bisz.dev/DevConnectFAQ" target="_blank" rel="noopener noreferrer" className="hover:underline underline-offset-2 text-devconnect">Find out more about DevConnect </a>
                                 <ArrowRight className="size-3 text-devconnect"></ArrowRight>
                             </div>
                         </HoverCardContent>
