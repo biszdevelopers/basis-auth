@@ -342,18 +342,31 @@ describe("SSO account API", () => {
     });
   });
 
-  it("publicly streams a stored profile picture", async () => {
+  it("publicly streams a stored profile picture with a sandboxed CSP", async () => {
     const response = await accountApp.request(`/api/picture/${user.id}`);
     expect(response.status).toBe(200);
     expect(response.headers.get("cross-origin-resource-policy")).toBe("same-site");
     expect(response.headers.get("content-type")).toContain("image/png");
+    expect(response.headers.get("content-security-policy")).toBe("default-src 'none'; sandbox");
     expect(Buffer.from(await response.arrayBuffer())).toEqual(user.picture);
   });
 
   it("returns not found when a public profile picture does not exist", async () => {
-    const response = await accountApp.request("/api/picture/different-user-id");
+    const response = await accountApp.request("/api/picture/00000000-0000-4000-8000-000000000000");
     expect(response.status).toBe(404);
     expect(await response.json()).toEqual({ error: "not_found" });
+  });
+
+  it("rate limits public picture requests", async () => {
+    let limited = false;
+    for (let index = 0; index < 130; index += 1) {
+      const response = await accountApp.request(`/api/picture/${user.id}`);
+      if (response.status === 429) {
+        limited = true;
+        break;
+      }
+    }
+    expect(limited).toBe(true);
   });
 });
 
@@ -493,7 +506,11 @@ describe("authorization interactions", () => {
 
     const response = await authorizationApp.request("/oauth/logout", {
       method: "POST",
-      headers: { Accept: "application/json", Cookie: "basis_sso=session-token; basis_bridge_id=interaction-token" },
+      headers: {
+        Origin: "https://auth.example.test",
+        Accept: "application/json",
+        Cookie: "basis_sso=session-token; basis_bridge_id=interaction-token",
+      },
     });
 
     expect(response.status).toBe(200);
@@ -501,6 +518,58 @@ describe("authorization interactions", () => {
     expect(sessions.destroy).toHaveBeenCalledWith("session-token");
     expect(oauth.clearInteractionUser).toHaveBeenCalledWith("request-id");
     expect(response.headers.getSetCookie().join("\n")).toContain("basis_sso=");
+  });
+
+  it("does not destroy the session for a cross-site logout without a matching hint", async () => {
+    const destroy = vi.fn();
+    const logoutApp = createApp(
+      config,
+      {} as OAuthService,
+      { publicJwks: { keys: [] } } as unknown as KeyService,
+      { find: vi.fn(), destroy } as unknown as SessionService,
+      {} as IdentityService,
+      {} as MicrosoftService,
+    );
+    const response = await logoutApp.request("/oauth/logout", {
+      headers: { "Sec-Fetch-Site": "cross-site" },
+    });
+    expect(response.status).toBe(400);
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
+  it("rejects a POST logout with missing browser-origin signals", async () => {
+    const destroy = vi.fn();
+    const logoutApp = createApp(
+      config,
+      {} as OAuthService,
+      { publicJwks: { keys: [] } } as unknown as KeyService,
+      { find: vi.fn(), destroy } as unknown as SessionService,
+      {} as IdentityService,
+      {} as MicrosoftService,
+    );
+    const response = await logoutApp.request("/oauth/logout", { method: "POST" });
+    expect(response.status).toBe(403);
+    expect(destroy).not.toHaveBeenCalled();
+  });
+
+  it("auto-redirects silent prompt=none authorizations without an interaction cookie", async () => {
+    const startAuthorization = vi.fn().mockResolvedValue({
+      id: "request-id",
+      interactionToken: "interaction-token",
+      autoRedirect: "https://client.example.test/callback?code=code&state=state",
+    });
+    const silentApp = createApp(
+      config,
+      { startAuthorization } as unknown as OAuthService,
+      { publicJwks: { keys: [] } } as unknown as KeyService,
+      { find: vi.fn().mockResolvedValue(undefined) } as unknown as SessionService,
+      {} as IdentityService,
+      {} as MicrosoftService,
+    );
+    const response = await silentApp.request("/oauth/authorize?client_id=client&prompt=none");
+    expect(response.status).toBe(302);
+    expect(response.headers.get("location")).toBe("https://client.example.test/callback?code=code&state=state");
+    expect(response.headers.getSetCookie().join("\n")).not.toContain("basis_bridge_id=");
   });
 
   it("redirects browser logout requests to the original authorization URL", async () => {

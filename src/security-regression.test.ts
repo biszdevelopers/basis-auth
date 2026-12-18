@@ -19,7 +19,10 @@ describe("webhook outbox helpers", () => {
       .toBe("logout:abc");
     expect(eventKeyFor({
       type: "revocation", audience: "aud", jti: "rev", validAfter: 1, expiresAt: null,
-    })).toBe("revoke:rev");
+    })).toBe("revoke:rev:1");
+    expect(eventKeyFor({
+      type: "revocation", audience: "aud", jti: "rev", validAfter: 0, expiresAt: null,
+    })).toBe("revoke:rev:0");
   });
 
   it("backs off exponentially with bounded jitter", () => {

@@ -163,6 +163,12 @@ describe("verifyRequestObject", () => {
     );
     await expect(verify(iatAfterExp, { clientJwks: jwks })).rejects.toThrow(/iat/);
 
+    const futureIatWithinLifetime = await signRequestObject(
+      key,
+      baseClaims({ iat: NOW_SECONDS + 100, exp: NOW_SECONDS + 600 }),
+    );
+    await expect(verify(futureIatWithinLifetime, { clientJwks: jwks })).rejects.toThrow(/future/);
+
     const badIat = await signRequestObject(key, baseClaims({ iat: "now" }));
     await expect(verify(badIat, { clientJwks: jwks })).rejects.toThrow(/iat/);
   });

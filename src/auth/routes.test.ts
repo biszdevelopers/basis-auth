@@ -197,6 +197,18 @@ function makeHarness(options: Parameters<typeof makeConfig>[0] = {}) {
     identity: identity as unknown as IdentityService,
     sessions: sessions as unknown as SessionService,
   });
+  const request = app.request.bind(app);
+  app.request = ((input: RequestInfo | URL, init?: RequestInit) => {
+    const method = (init?.method ?? "GET").toUpperCase();
+    if (["POST", "PUT", "PATCH", "DELETE"].includes(method)) {
+      const headers = new Headers(init?.headers);
+      if (!headers.has("origin") && !headers.has("sec-fetch-site")) {
+        headers.set("origin", new URL(config.issuer).origin);
+      }
+      return request(input, { ...init, headers });
+    }
+    return request(input, init);
+  }) as typeof app.request;
   return { app, config, oauth, identity, sessions, ...fake };
 }
 
