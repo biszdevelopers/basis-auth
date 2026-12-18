@@ -1,5 +1,6 @@
 import { sql } from "drizzle-orm";
 import {
+  bigserial,
   boolean,
   check,
   customType,
@@ -79,6 +80,8 @@ export const oidcClients = pgTable(
     clientId: text("client_id").primaryKey(),
     metadata: jsonb("metadata").notNull().$type<Record<string, unknown>>(),
     secretHash: text("secret_hash"),
+    previousSecretHash: text("previous_secret_hash"),
+    previousSecretExpiresAt: timestamp("previous_secret_expires_at", { withTimezone: true }),
     resources: jsonb("resources").notNull().$type<string[]>(),
     requireConsent: boolean("require_consent").notNull().default(true),
     filterMode: text("filter_mode").$type<"whitelist" | "blacklist" | null>(),
@@ -178,6 +181,9 @@ export const resourceServers = pgTable("resource_servers", {
   audience: text("audience").primaryKey(),
   name: text("name").notNull(),
   secretHash: text("secret_hash").notNull(),
+  previousSecretHash: text("previous_secret_hash"),
+  previousSecretExpiresAt: timestamp("previous_secret_expires_at", { withTimezone: true }),
+  trustedInternalReader: boolean("trusted_internal_reader").notNull().default(false),
   createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
   backchannelLogoutUris: jsonb("backchannel_logout_uris").notNull().default([]).$type<string[]>(),
   updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
@@ -205,11 +211,15 @@ export const authSessions = pgTable(
       .notNull()
       .references(() => users.id, { onDelete: "cascade" }),
     authenticatedAt: timestamp("authenticated_at", { withTimezone: true }).notNull(),
+    authMethods: jsonb("auth_methods").notNull().default(["microsoft"]).$type<string[]>(),
     lastSeenAt: timestamp("last_seen_at", { withTimezone: true }).notNull().defaultNow(),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [index("auth_sessions_expires_at_idx").on(table.expiresAt)],
+  (table) => [
+    index("auth_sessions_expires_at_idx").on(table.expiresAt),
+    index("auth_sessions_user_id_idx").on(table.userId),
+  ],
 );
 
 export const authorizationRequests = pgTable(
@@ -226,6 +236,7 @@ export const authorizationRequests = pgTable(
     resource: text("resource").notNull(),
     state: text("state").notNull(),
     nonce: text("nonce").notNull(),
+    loginHint: text("login_hint"),
     codeChallenge: text("code_challenge").notNull(),
     userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
     authenticatedAt: timestamp("authenticated_at", { withTimezone: true }),
@@ -233,7 +244,10 @@ export const authorizationRequests = pgTable(
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
-  (table) => [index("authorization_requests_expires_at_idx").on(table.expiresAt)],
+  (table) => [
+    index("authorization_requests_expires_at_idx").on(table.expiresAt),
+    index("authorization_requests_interaction_hash_idx").on(table.interactionHash),
+  ],
 );
 
 export const authorizationCodes = pgTable(
@@ -276,6 +290,7 @@ export const authorizationSessions = pgTable(
     authenticatedAt: timestamp("authenticated_at", { withTimezone: true }),
     accessTokenJti: text("access_token_jti").unique(),
     accessTokenExpiresAt: timestamp("access_token_expires_at", { withTimezone: true }),
+    dpopJkt: text("dpop_jkt"),
     createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
     refreshExpiresAt: timestamp("refresh_expires_at", { withTimezone: true }),
     revokedAt: timestamp("revoked_at", { withTimezone: true }),
@@ -350,4 +365,181 @@ export const upstreamAuthRequests = pgTable(
     expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
   },
   (table) => [index("upstream_auth_requests_expires_at_idx").on(table.expiresAt)],
+);
+
+export const passkeyCredentials = pgTable(
+  "passkey_credentials",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    credentialId: text("credential_id").notNull(),
+    publicKey: text("public_key").notNull(),
+    counter: integer("counter").notNull().default(0),
+    transports: jsonb("transports").notNull().default([]).$type<string[]>(),
+    deviceType: text("device_type").notNull().default("singleDevice"),
+    backedUp: boolean("backed_up").notNull().default(false),
+    nickname: text("nickname"),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("passkey_credentials_credential_id_unique").on(table.credentialId),
+    index("passkey_credentials_user_id_idx").on(table.userId),
+  ],
+);
+
+export const webauthnChallenges = pgTable(
+  "webauthn_challenges",
+  {
+    id: uuid("id").primaryKey(),
+    challenge: text("challenge").notNull(),
+    purpose: text("purpose").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    authorizationRequestId: uuid("authorization_request_id").references(() => authorizationRequests.id, { onDelete: "cascade" }),
+    bindingHash: text("binding_hash"),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  },
+  (table) => [index("webauthn_challenges_expires_at_idx").on(table.expiresAt)],
+);
+
+export const recoveryCodes = pgTable(
+  "recovery_codes",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    codeHash: text("code_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    usedAt: timestamp("used_at", { withTimezone: true }),
+    revokedAt: timestamp("revoked_at", { withTimezone: true }),
+  },
+  (table) => [index("recovery_codes_user_id_idx").on(table.userId)],
+);
+
+export const preprovisionedEnrollments = pgTable(
+  "preprovisioned_enrollments",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    tokenHash: text("token_hash").notNull(),
+    createdBy: uuid("created_by").references(() => users.id, { onDelete: "set null" }),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  },
+  (table) => [index("preprovisioned_enrollments_expires_at_idx").on(table.expiresAt)],
+);
+
+export const auditEvents = pgTable(
+  "audit_events",
+  {
+    id: bigserial("id", { mode: "number" }).primaryKey(),
+    actorType: text("actor_type").notNull(),
+    actorId: text("actor_id"),
+    action: text("action").notNull(),
+    targetType: text("target_type"),
+    targetId: text("target_id"),
+    outcome: text("outcome").notNull().default("success"),
+    requestId: text("request_id"),
+    ip: text("ip"),
+    metadata: jsonb("metadata").notNull().default({}).$type<Record<string, unknown>>(),
+    prevHash: text("prev_hash").notNull(),
+    eventHash: text("event_hash").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    index("audit_events_created_at_idx").on(table.createdAt),
+    index("audit_events_action_idx").on(table.action),
+    index("audit_events_actor_idx").on(table.actorType, table.actorId),
+  ],
+);
+
+export const webhookDeliveries = pgTable(
+  "webhook_deliveries",
+  {
+    id: uuid("id").primaryKey(),
+    audience: text("audience").notNull(),
+    uri: text("uri").notNull(),
+    eventType: text("event_type").notNull(),
+    eventKey: text("event_key").notNull(),
+    payload: jsonb("payload").notNull().$type<Record<string, unknown>>(),
+    attempts: integer("attempts").notNull().default(0),
+    nextAttemptAt: timestamp("next_attempt_at", { withTimezone: true }).notNull().defaultNow(),
+    leaseUntil: timestamp("lease_until", { withTimezone: true }),
+    status: text("status").notNull().default("pending"),
+    lastStatusCode: integer("last_status_code"),
+    lastError: text("last_error"),
+    deliveredAt: timestamp("delivered_at", { withTimezone: true }),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    updatedAt: timestamp("updated_at", { withTimezone: true }).notNull().defaultNow(),
+  },
+  (table) => [
+    uniqueIndex("webhook_deliveries_event_uri_unique").on(table.eventKey, table.uri),
+    index("webhook_deliveries_pending_idx").on(table.nextAttemptAt).where(sql`${table.status} = 'pending'`),
+    index("webhook_deliveries_audience_idx").on(table.audience),
+  ],
+);
+
+export const pushedAuthorizationRequests = pgTable(
+  "pushed_authorization_requests",
+  {
+    requestUriHash: text("request_uri_hash").primaryKey(),
+    clientId: text("client_id")
+      .notNull()
+      .references(() => oidcClients.clientId, { onDelete: "cascade" }),
+    params: jsonb("params").notNull().$type<Record<string, string | string[]>>(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+    consumedAt: timestamp("consumed_at", { withTimezone: true }),
+  },
+  (table) => [index("pushed_authorization_requests_expires_at_idx").on(table.expiresAt)],
+);
+
+export const oauthReplayKeys = pgTable(
+  "oauth_replay_keys",
+  {
+    keyHash: text("key_hash").primaryKey(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("oauth_replay_keys_expires_at_idx").on(table.expiresAt)],
+);
+
+export const federatedIdentities = pgTable(
+  "federated_identities",
+  {
+    id: uuid("id").primaryKey(),
+    userId: uuid("user_id")
+      .notNull()
+      .references(() => users.id, { onDelete: "cascade" }),
+    providerId: text("provider_id").notNull(),
+    issuer: text("issuer").notNull(),
+    subject: text("subject").notNull(),
+    email: text("email").notNull(),
+    createdAt: timestamp("created_at", { withTimezone: true }).notNull().defaultNow(),
+    lastUsedAt: timestamp("last_used_at", { withTimezone: true }),
+  },
+  (table) => [
+    uniqueIndex("federated_identities_provider_subject_unique").on(table.providerId, table.issuer, table.subject),
+    index("federated_identities_user_idx").on(table.userId),
+  ],
+);
+
+export const federationAuthRequests = pgTable(
+  "federation_auth_requests",
+  {
+    state: text("state").primaryKey(),
+    providerId: text("provider_id").notNull(),
+    purpose: text("purpose").notNull(),
+    userId: uuid("user_id").references(() => users.id, { onDelete: "cascade" }),
+    authorizationRequestId: uuid("authorization_request_id").references(() => authorizationRequests.id, { onDelete: "cascade" }),
+    codeVerifier: text("code_verifier").notNull(),
+    nonce: text("nonce").notNull(),
+    expiresAt: timestamp("expires_at", { withTimezone: true }).notNull(),
+  },
+  (table) => [index("federation_auth_requests_expires_at_idx").on(table.expiresAt)],
 );

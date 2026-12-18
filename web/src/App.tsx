@@ -38,7 +38,6 @@ function isPublicClientInformation(value: unknown): value is PublicClientInforma
     const candidate = owner as Record<string, unknown>;
     return typeof candidate.id === "string" &&
       typeof candidate.name === "string" &&
-      typeof candidate.email === "string" &&
       (typeof candidate.picture === "string" || candidate.picture === null);
   });
 }

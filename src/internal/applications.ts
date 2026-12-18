@@ -4,7 +4,7 @@ import { and, eq, inArray, sql } from "drizzle-orm";
 import { isEphemeralLocalhostRedirectUri } from "../config.js";
 import type { Database } from "../database/client.js";
 import { replaceResourceScopes, resourceWithScopeMappings, resourceWithScopes } from "../database/resource-scopes.js";
-import { defaultPermissions, oidcClientOrganizations, oidcClients, oidcPermissions, organizations, resourceServers, users } from "../database/schema.js";
+import { defaultPermissions, oidcClientOrganizations, oidcClients, oidcPermissions, organizations, resourceServers, userPermissions, users } from "../database/schema.js";
 import { generateSecret, hashClientSecret, hashNewResourceSecret, type ClientOwner, type StoredClientMetadata } from "../database/seed.js";
 import { scopesCover } from "../oauth/scopes.js";
 import { createBackchannelVerifier } from "./backchannel.js";
@@ -125,8 +125,10 @@ function validRedirectUri(value: string, isPublic: boolean) {
   if (isEphemeralLocalhostRedirectUri(value)) return isPublic;
   try {
     const url = new URL(value);
-    return (url.protocol === "http:" || url.protocol === "https:") &&
-      !url.username && !url.password;
+    if (url.hash) return false;
+    if (url.username || url.password) return false;
+    if (url.protocol === "https:") return true;
+    return url.protocol === "http:" && ["localhost", "127.0.0.1", "[::1]", "::1"].includes(url.hostname);
   } catch {
     return false;
   }
@@ -137,7 +139,9 @@ export function createInternalApplicationService(
   issuer: string,
   invalidateClient: (clientId: string) => void,
   backchannel = createBackchannelVerifier(db),
+  options: { secretOverlapSeconds?: number } = {},
 ) {
+  const secretOverlapMs = (options.secretOverlapSeconds ?? 24 * 60 * 60) * 1000;
   async function clientRow(clientId: string, database: Database | Transaction = db) {
     const [row] = await database.select().from(oidcClients).where(eq(oidcClients.clientId, clientId)).limit(1);
     return row;
@@ -173,9 +177,25 @@ export function createInternalApplicationService(
     return sql`${oidcClients.metadata} || ${JSON.stringify(fields)}::jsonb`;
   }
 
-  async function saveMetadata(clientId: string, fields: Partial<StoredClientMetadata>) {
-    await db.update(oidcClients).set({ metadata: metadataPatch(fields), updatedAt: new Date() }).where(eq(oidcClients.clientId, clientId));
+  async function saveMetadata(
+    clientId: string,
+    fields: Partial<StoredClientMetadata>,
+    database: Database | Transaction = db,
+  ) {
+    await database.update(oidcClients).set({ metadata: metadataPatch(fields), updatedAt: new Date() }).where(eq(oidcClients.clientId, clientId));
     invalidateClient(clientId);
+  }
+
+  async function lockClient(
+    tx: Transaction,
+    clientId: string,
+    actor: ApplicationActor,
+    permission: string,
+  ) {
+    const [row] = await tx.select({ clientId: oidcClients.clientId }).from(oidcClients)
+      .where(eq(oidcClients.clientId, clientId)).for("update");
+    if (!row) throw new InternalApplicationError(404, "not_found", "Application not found");
+    return accessible(clientId, actor, permission, tx);
   }
 
   async function list(actor: ApplicationActor) {
@@ -338,49 +358,91 @@ export function createInternalApplicationService(
   }
 
   async function rotateSecret(clientId: string, actor: ApplicationActor) {
-    const { metadata, membership } = await accessible(clientId, actor, applicationPermissions.credentials);
-    requireAdmin(membership.role);
-    if (metadata.redirectUris.some(isEphemeralLocalhostRedirectUri)) {
-      throw new InternalApplicationError(409, "invalid_client_type", "Remove ephemeral localhost redirect URIs before making this client confidential");
-    }
-    const clientSecret = generateSecret();
-    await db.update(oidcClients).set({ secretHash: await hashClientSecret(clientSecret), metadata: metadataPatch({ public: false }), updatedAt: new Date() }).where(eq(oidcClients.clientId, clientId));
+    requireGlobal(actor, applicationPermissions.credentials);
+    const result = await db.transaction(async (tx) => {
+      const [row] = await tx.select({ secretHash: oidcClients.secretHash }).from(oidcClients)
+        .where(eq(oidcClients.clientId, clientId)).for("update");
+      if (!row) throw new InternalApplicationError(404, "not_found", "Application not found");
+      const { metadata, membership } = await accessible(clientId, actor, applicationPermissions.credentials, tx);
+      requireAdmin(membership.role);
+      if (metadata.redirectUris.some(isEphemeralLocalhostRedirectUri)) {
+        throw new InternalApplicationError(409, "invalid_client_type", "Remove ephemeral localhost redirect URIs before making this client confidential");
+      }
+      const clientSecret = generateSecret();
+      await tx.update(oidcClients).set({
+        secretHash: await hashClientSecret(clientSecret),
+        previousSecretHash: row.secretHash,
+        previousSecretExpiresAt: row.secretHash ? new Date(Date.now() + secretOverlapMs) : null,
+        metadata: metadataPatch({ public: false }),
+        updatedAt: new Date(),
+      }).where(eq(oidcClients.clientId, clientId));
+      return clientSecret;
+    });
     invalidateClient(clientId);
-    return clientSecret;
+    return result;
   }
 
   async function removeSecret(clientId: string, actor: ApplicationActor) {
-    const { membership } = await accessible(clientId, actor, applicationPermissions.credentials);
-    requireAdmin(membership.role);
-    await db.update(oidcClients).set({ secretHash: null, metadata: metadataPatch({ public: true }), updatedAt: new Date() }).where(eq(oidcClients.clientId, clientId));
+    requireGlobal(actor, applicationPermissions.credentials);
+    await db.transaction(async (tx) => {
+      const { membership } = await accessible(clientId, actor, applicationPermissions.credentials, tx);
+      requireAdmin(membership.role);
+      await tx.update(oidcClients).set({
+        secretHash: null,
+        previousSecretHash: null,
+        previousSecretExpiresAt: null,
+        metadata: metadataPatch({ public: true }),
+        updatedAt: new Date(),
+      }).where(eq(oidcClients.clientId, clientId));
+    });
     invalidateClient(clientId);
   }
 
   async function addOwner(clientId: string, actor: ApplicationActor, userId: string, role: ClientOwner["role"]) {
-    const { metadata, membership } = await accessible(clientId, actor, applicationPermissions.owners);
-    requireAdmin(membership.role);
-    if (metadata.owners.some((owner) => owner.id === userId)) throw new InternalApplicationError(409, "conflict", "User is already a member");
-    const [person] = await db.select({ id: users.id, disabled: users.disabled }).from(users).where(eq(users.id, userId)).limit(1);
-    if (!person || person.disabled) throw new InternalApplicationError(400, "invalid_user", "User does not exist or is disabled");
-    await saveMetadata(clientId, { owners: [...metadata.owners, { id: userId, role }] });
+    requireGlobal(actor, applicationPermissions.owners);
+    await db.transaction(async (tx) => {
+      const { metadata } = await lockClient(tx, clientId, actor, applicationPermissions.owners);
+      requireAdmin(metadata.owners.find((owner) => owner.id === actor.id)?.role ?? "role.GENERAL");
+      if (metadata.owners.some((owner) => owner.id === userId)) throw new InternalApplicationError(409, "conflict", "User is already a member");
+      const [person] = await tx.select({ id: users.id, disabled: users.disabled }).from(users).where(eq(users.id, userId)).limit(1);
+      if (!person || person.disabled) throw new InternalApplicationError(400, "invalid_user", "User does not exist or is disabled");
+      await saveMetadata(clientId, { owners: [...metadata.owners, { id: userId, role }] }, tx);
+    });
   }
 
   async function updateOwner(clientId: string, actor: ApplicationActor, userId: string, role: ClientOwner["role"]) {
-    const { metadata, membership } = await accessible(clientId, actor, applicationPermissions.owners);
-    requireAdmin(membership.role);
-    const target = metadata.owners.find((owner) => owner.id === userId);
-    if (!target) throw new InternalApplicationError(404, "not_found", "Application member not found");
-    if (target.role === "role.ADMIN" && role !== "role.ADMIN" && metadata.owners.filter((owner) => owner.role === "role.ADMIN").length === 1) throw new InternalApplicationError(409, "last_admin", "The final application admin cannot be demoted");
-    await saveMetadata(clientId, { owners: metadata.owners.map((owner) => owner.id === userId ? { ...owner, role } : owner) });
+    requireGlobal(actor, applicationPermissions.owners);
+    await db.transaction(async (tx) => {
+      const { metadata } = await lockClient(tx, clientId, actor, applicationPermissions.owners);
+      const actorOwner = metadata.owners.find((owner) => owner.id === actor.id);
+      requireAdmin(actorOwner?.role ?? "role.GENERAL");
+      const target = metadata.owners.find((owner) => owner.id === userId);
+      if (!target) throw new InternalApplicationError(404, "not_found", "Application member not found");
+      if (target.role === "role.ADMIN" && role !== "role.ADMIN" && metadata.owners.filter((owner) => owner.role === "role.ADMIN").length === 1) throw new InternalApplicationError(409, "last_admin", "The final application admin cannot be demoted");
+      await saveMetadata(clientId, { owners: metadata.owners.map((owner) => owner.id === userId ? { ...owner, role } : owner) }, tx);
+    });
   }
 
   async function removeOwner(clientId: string, actor: ApplicationActor, userId: string) {
-    const { metadata, membership } = await accessible(clientId, actor, applicationPermissions.owners);
-    requireAdmin(membership.role);
-    const target = metadata.owners.find((owner) => owner.id === userId);
-    if (!target) throw new InternalApplicationError(404, "not_found", "Application member not found");
-    if (target.role === "role.ADMIN" && metadata.owners.filter((owner) => owner.role === "role.ADMIN").length === 1) throw new InternalApplicationError(409, "last_admin", "The final application admin cannot be removed");
-    await saveMetadata(clientId, { owners: metadata.owners.filter((owner) => owner.id !== userId) });
+    requireGlobal(actor, applicationPermissions.owners);
+    await db.transaction(async (tx) => {
+      const { metadata } = await lockClient(tx, clientId, actor, applicationPermissions.owners);
+      const actorOwner = metadata.owners.find((owner) => owner.id === actor.id);
+      requireAdmin(actorOwner?.role ?? "role.GENERAL");
+      const target = metadata.owners.find((owner) => owner.id === userId);
+      if (!target) throw new InternalApplicationError(404, "not_found", "Application member not found");
+      if (target.role === "role.ADMIN" && metadata.owners.filter((owner) => owner.role === "role.ADMIN").length === 1) throw new InternalApplicationError(409, "last_admin", "The final application admin cannot be removed");
+      const owners = metadata.owners.filter((owner) => owner.id !== userId);
+      await saveMetadata(clientId, { owners }, tx);
+      const replacement = owners.find((owner) => owner.role === "role.ADMIN") ?? owners[0];
+      if (replacement) {
+        await tx.update(resourceServers).set({ createdBy: replacement.id, updatedAt: new Date() })
+          .where(and(
+            eq(resourceServers.audience, `urn:basis:api:${clientId}`),
+            eq(resourceServers.createdBy, userId),
+          ));
+      }
+    });
   }
 
   async function resourceRow(resourceId: string, database: Database | Transaction = db) {
@@ -535,9 +597,14 @@ export function createInternalApplicationService(
     requireScopedAccess(actor, "Resources", "update");
     return db.transaction(async (tx) => {
       const [resource] = await tx.select().from(resourceServers).where(eq(resourceServers.audience, resourceId)).for("update");
-      requireResourceAccess(actor, resource, "update");
+      const current = requireResourceAccess(actor, resource, "update");
       const secret = generateSecret();
-      await tx.update(resourceServers).set({ secretHash: await hashClientSecret(secret), updatedAt: new Date() })
+      await tx.update(resourceServers).set({
+        secretHash: await hashClientSecret(secret),
+        previousSecretHash: current.secretHash,
+        previousSecretExpiresAt: new Date(Date.now() + secretOverlapMs),
+        updatedAt: new Date(),
+      })
         .where(eq(resourceServers.audience, resourceId));
       return { resourceSecret: secret };
     });
@@ -687,6 +754,11 @@ export function createInternalApplicationService(
         .where(and(eq(oidcPermissions.clientId, clientId), eq(oidcPermissions.permission, permission)))
         .returning({ permission: oidcPermissions.permission });
       if (!deleted.length) throw new InternalApplicationError(404, "not_found", "Permission definition not found");
+      await tx.delete(userPermissions)
+        .where(and(
+          eq(userPermissions.applicationId, clientId),
+          sql`lower(${userPermissions.permission}) = lower(${permission})`,
+        ));
       await tx.update(oidcClients).set({
         permissionCatalogVersion: sql`${oidcClients.permissionCatalogVersion} + 1`,
         updatedAt: new Date(),
@@ -718,10 +790,13 @@ export function createInternalApplicationService(
   }
 
   async function updateRedirectUris(clientId: string, actor: ApplicationActor, redirectUris: string[]) {
-    const { metadata } = await accessible(clientId, actor, applicationPermissions.redirects);
-    const values = unique(redirectUris);
-    if (!values.length || values.length !== redirectUris.length || values.some((uri) => !validRedirectUri(uri, metadata.public))) throw new InternalApplicationError(400, "invalid_redirect_uris", "Redirect URIs must be unique and valid for this client type");
-    await saveMetadata(clientId, { redirectUris: values });
+    requireGlobal(actor, applicationPermissions.redirects);
+    await db.transaction(async (tx) => {
+      const { metadata } = await lockClient(tx, clientId, actor, applicationPermissions.redirects);
+      const values = unique(redirectUris);
+      if (!values.length || values.length !== redirectUris.length || values.some((uri) => !validRedirectUri(uri, metadata.public))) throw new InternalApplicationError(400, "invalid_redirect_uris", "Redirect URIs must be unique and valid for this client type");
+      await saveMetadata(clientId, { redirectUris: values }, tx);
+    });
   }
 
   return {

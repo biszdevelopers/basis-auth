@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { userPermissions } from "./database/schema.js";
+import { oidcPermissions, userPermissions } from "./database/schema.js";
 import { createIdentityService, deriveBasisStudentDetails } from "./identity.js";
 
 describe("deriveBasisStudentDetails", () => {
@@ -40,7 +40,12 @@ describe("application-scoped permissions", () => {
             { permission: "Assets.Assets.upload" },
             { permission: "Assets.Assets.create" },
           ]) }
-        : {
+        : table === oidcPermissions
+          ? { where: () => Promise.resolve([
+              { permission: "Assets.Assets.create", description: "Create assets" },
+              { permission: "Assets.Assets.upload", description: "Upload assets" },
+            ]) }
+          : {
             where: () => ({
               limit: () => ({
                 prepare: () => ({ execute: vi.fn() }),

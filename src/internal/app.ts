@@ -1,8 +1,11 @@
 import { DelegatedPermissionSet, type Permission } from "@basis/schema/permissions";
 import { Hono, type Context } from "hono";
+import { bodyLimit } from "hono/body-limit";
 import { secureHeaders } from "hono/secure-headers";
 import { z } from "zod";
 import { backchannelLogoutUriSchema } from "../config.js";
+import type { AuditService } from "../audit.js";
+import { metrics, metricsMiddleware } from "../observability.js";
 import type { KeyService } from "../oauth/keys.js";
 import type { createLogoutService } from "../oauth/logout.js";
 import type { OAuthService } from "../oauth/service.js";
@@ -20,11 +23,19 @@ type ManagementOptions = {
   audience: string;
   scope: string;
   sessions?: Pick<OAuthService, "listAuthorizationSessions" | "endAuthorizationSession">;
+  stepUpMaxAgeSeconds?: number;
+  permissionsForActor?: (userId: string) => Promise<string[]>;
+  preprovisioningEnabled?: boolean;
+  outbox?: {
+    list: (input?: { limit?: number; audience?: string; status?: string }) => Promise<unknown[]>;
+    retry: (id: string) => Promise<boolean>;
+  };
 };
 
 type InternalEnvironment = { Variables: { resourceAudience: string; resourceSecret: string } };
 type ResourceAuthentication = {
   verifyResource: (audience: string, secret: string) => Promise<boolean>;
+  canReadUsers?: (audience: string) => Promise<boolean>;
   userWriteResources?: readonly string[];
 };
 
@@ -41,10 +52,16 @@ export function createInternalApp(
   users: InternalUserService,
   management?: ManagementOptions,
   executeLogout?: ReturnType<typeof createLogoutService>,
+  audit?: AuditService,
 ) {
   const app = new Hono<InternalEnvironment>();
   const userWriteResources = new Set(authentication.userWriteResources);
   app.use("*", secureHeaders());
+  app.use("*", metricsMiddleware("internal"));
+  app.use("*", bodyLimit({
+    maxSize: 8 * 1024 * 1024,
+    onError: (c) => c.json({ error: "payload_too_large" }, 413),
+  }));
   app.use("*", async (c, next) => {
     c.header("Cache-Control", "no-store");
     const secret = c.req.header("authorization")?.match(/^Bearer ([!-~]{1,256})$/i)?.[1];
@@ -56,8 +73,35 @@ export function createInternalApp(
     c.set("resourceSecret", secret);
     await next();
   });
+  if (audit) {
+    app.use("*", async (c, next) => {
+      await next();
+      try {
+        await audit.log({
+          actorType: "resource",
+          actorId: c.get("resourceAudience"),
+          action: `internal.${c.req.method} ${c.req.routePath || c.req.path}`,
+          outcome: c.res.status < 400 ? "success" : "failure",
+          metadata: { status: c.res.status },
+        });
+      } catch {
+        // Audit failures must not change the API response.
+      }
+    });
+  }
+
+  app.get("/internal/metrics", (c) => c.json(metrics.snapshot()));
+
+  const requireUserRead = async (c: Context<InternalEnvironment>) => {
+    if (authentication.canReadUsers && !(await authentication.canReadUsers(c.get("resourceAudience")))) {
+      return c.json({ error: "forbidden" }, 403);
+    }
+    return undefined;
+  };
 
   app.get("/internal/users/:userId", async (c) => {
+    const denied = await requireUserRead(c);
+    if (denied) return denied;
     try {
       const user = await users.findUser(c.req.param("userId"));
       return user ? c.json({ user }) : c.json({ error: "user_not_found" }, 404);
@@ -70,10 +114,18 @@ export function createInternalApp(
   });
 
   app.get("/internal/users/:userId/picture", async (c) => {
+    const denied = await requireUserRead(c);
+    if (denied) return denied;
     try {
       const picture = await users.findPicture(c.req.param("userId"));
-      if (!picture?.data || !picture.contentType) return c.json({ error: "picture_not_found" }, 404);
+      if (
+        !picture?.data ||
+        !picture.contentType ||
+        !["image/png", "image/jpeg", "image/gif", "image/webp"].includes(picture.contentType)
+      ) return c.json({ error: "picture_not_found" }, 404);
       c.header("Content-Type", picture.contentType);
+      c.header("Content-Security-Policy", "default-src 'none'; sandbox");
+      c.header("Content-Disposition", 'inline; filename="picture"');
       return c.body(new Uint8Array(picture.data));
     } catch (error) {
       if (error instanceof InternalUserError) {
@@ -127,7 +179,7 @@ export function createInternalApp(
     });
   }
 
-  async function actor(c: Context<InternalEnvironment>): Promise<{ actor: ApplicationActor; jti: string }> {
+  async function actor(c: Context<InternalEnvironment>): Promise<{ actor: ApplicationActor; jti: string; authTime?: number }> {
     if (!management) throw new InternalApplicationError(404, "not_found", "Application management is unavailable");
     if (c.get("resourceAudience") !== management.audience) {
       throw new InternalApplicationError(403, "forbidden", "Portal resource credentials are required");
@@ -140,7 +192,14 @@ export function createInternalApp(
       if (claims.gty === "client_credentials" || claims.client_id !== management.clientId || !scopes.has(management.scope)) {
         throw new Error("actor token is not a portal user token");
       }
-      return { actor: { id: claims.sub, permissions: claims.permissions }, jti: claims.jti };
+      const livePermissions = management.permissionsForActor
+        ? await management.permissionsForActor(claims.sub)
+        : claims.permissions;
+      return {
+        actor: { id: claims.sub, permissions: livePermissions },
+        jti: claims.jti,
+        authTime: claims.auth_time,
+      };
     } catch {
       throw new InternalApplicationError(403, "forbidden", "Invalid access token");
     }
@@ -149,6 +208,16 @@ export function createInternalApp(
   async function managed(c: Context<InternalEnvironment>, operation: (actor: ApplicationActor, actorJti: string) => Promise<unknown>) {
     try {
       const identity = await actor(c);
+      if (
+        management?.stepUpMaxAgeSeconds !== undefined &&
+        c.req.method !== "GET" &&
+        c.req.method !== "HEAD"
+      ) {
+        const nowSeconds = Math.floor(Date.now() / 1000);
+        if (!identity.authTime || nowSeconds - identity.authTime > management.stepUpMaxAgeSeconds) {
+          throw new InternalApplicationError(403, "step_up_required", "Sign in again before performing this action");
+        }
+      }
       return c.json(await operation(identity.actor, identity.jti) as never);
     } catch (error) {
       if (error instanceof InternalApplicationError) return c.json({ error: error.code, message: error.message }, error.status);
@@ -172,14 +241,15 @@ export function createInternalApp(
     if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
       throw new InternalApplicationError(403, "forbidden", "User updates require BiszPortal.Users.update");
     }
+    const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
     const body = await c.req.json<unknown>();
     if (
-      who.id === c.req.param("userId") && body && typeof body === "object" && !Array.isArray(body) &&
+      who.id.toLowerCase() === userId && body && typeof body === "object" && !Array.isArray(body) &&
       "disabled" in body && body.disabled === true
     ) {
       throw new InternalApplicationError(400, "invalid_request", "You cannot disable your own account");
     }
-    return users.patchManagementUser(c.req.param("userId"), body);
+    return users.patchManagementUser(userId, body, who);
   }));
 
   if (management?.sessions) {
@@ -205,6 +275,86 @@ export function createInternalApp(
   }
 
   if (management) {
+    if (audit) {
+      app.get("/internal/audit/events", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+        const beforeId = c.req.query("beforeId") ? Number(c.req.query("beforeId")) : undefined;
+        return audit.list({
+          limit: Number.isFinite(limit) ? limit : undefined,
+          beforeId: Number.isFinite(beforeId) ? beforeId : undefined,
+          action: c.req.query("action") || undefined,
+          actorId: c.req.query("actorId") || undefined,
+        });
+      }));
+      app.get("/internal/audit/verify", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        const checkpoint = c.req.query("checkpoint") || undefined;
+        return audit.verifyChain({ checkpoint });
+      }));
+      app.get("/internal/audit/checkpoint", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Audit access requires BiszPortal.Users.read");
+        }
+        return audit.checkpoint();
+      }));
+    }
+    if (management.outbox) {
+      app.get("/internal/webhooks/deliveries", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Webhook history requires BiszPortal.Users.read");
+        }
+        const limit = c.req.query("limit") ? Number(c.req.query("limit")) : undefined;
+        return {
+          deliveries: await management.outbox!.list({
+            limit: Number.isFinite(limit) ? limit : undefined,
+            audience: c.req.query("audience") || undefined,
+            status: c.req.query("status") || undefined,
+          }),
+        };
+      }));
+      app.post("/internal/webhooks/deliveries/:id/retry", (c) => managed(c, async (who) => {
+        if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+          throw new InternalApplicationError(403, "forbidden", "Webhook retry requires BiszPortal.Users.update");
+        }
+        const delivered = await management.outbox!.retry(c.req.param("id"));
+        return { delivered };
+      }));
+    }
+    app.post("/internal/management/users/preprovision", (c) => managed(c, async (who) => {
+      if (!management.preprovisioningEnabled) {
+        throw new InternalApplicationError(404, "not_found", "Pre-provisioning is disabled");
+      }
+      if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User pre-provisioning requires BiszPortal.Users.update");
+      }
+      const body = z.object({
+        email: z.email(),
+        displayName: z.string().trim().max(200).optional(),
+      }).parse(await c.req.json());
+      return users.preprovisionUser(body);
+    }));
+    app.get("/internal/management/users/:userId/export", (c) => managed(c, async (who) => {
+      const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
+      if (who.id.toLowerCase() !== userId && !new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.read" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User export requires BiszPortal.Users.read");
+      }
+      return users.exportUser(userId);
+    }));
+    app.delete("/internal/management/users/:userId", (c) => managed(c, async (who) => {
+      if (!new DelegatedPermissionSet(who.permissions).has("BiszPortal.Users.update" as Permission)) {
+        throw new InternalApplicationError(403, "forbidden", "User deletion requires BiszPortal.Users.update");
+      }
+      const userId = z.uuid().parse(c.req.param("userId")).toLowerCase();
+      if (who.id.toLowerCase() === userId) {
+        throw new InternalApplicationError(400, "invalid_request", "You cannot delete your own account");
+      }
+      return users.deleteUser(userId);
+    }));
     const roleSchema = z.enum(["role.ADMIN", "role.GENERAL"]);
     const oauthScope = /^[\x21\x23-\x5b\x5d-\x7e]+$/;
     const upstreamScopeSchema = z.string().trim().regex(oauthScope, "Enter one valid upstream scope").nullable();
@@ -236,7 +386,7 @@ export function createInternalApp(
       z.object({ action: z.literal("remove"), scope: z.string().min(1) }),
     ]);
     const logoutUrisSchema = z.object({
-      backchannelLogoutUris: z.array(backchannelLogoutUriSchema).optional(),
+      backchannelLogoutUris: z.array(backchannelLogoutUriSchema).max(10).optional(),
       backchannelLogoutUri: backchannelLogoutUriSchema.nullable().optional(),
     }).refine(
       (value) => value.backchannelLogoutUris !== undefined || value.backchannelLogoutUri !== undefined,
@@ -398,6 +548,16 @@ export function createInternalApp(
       return { application: await management.applications.detail(c.req.param("clientId"), who) };
     }));
   }
+
+  app.onError((error, c) => {
+    if (error instanceof z.ZodError) {
+      return c.json({ error: "invalid_request", message: error.issues[0]?.message ?? "Invalid request" }, 400);
+    }
+    if (error instanceof SyntaxError) {
+      return c.json({ error: "invalid_request", message: "Request body is not valid JSON" }, 400);
+    }
+    return c.json({ error: "server_error" }, 500);
+  });
 
   return app;
 }

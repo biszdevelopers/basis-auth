@@ -14,13 +14,16 @@ export default defineConfig({
   build: {
     outDir: "dist",
     emptyOutDir: true,
+    sourcemap: false,
   },
   server: {
     proxy: {
       "/oauth": "http://localhost:3000",
+      "/account": "http://localhost:3000",
       "/.well-known": "http://localhost:3000",
       "/api": "http://localhost:3000",
       "/health": "http://localhost:3000",
+      "/ready": "http://localhost:3000",
       "/assets": "http://localhost:3000",
     },
   },

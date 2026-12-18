@@ -174,68 +174,49 @@ it("decodes a UTF-8 encoded bridge error", async () => {
   }
 });
 
-it("shows a scrollable owner list and copies an owner email", async () => {
-  const copy = vi.fn().mockResolvedValue(undefined);
-  const clipboardDescriptor = Object.getOwnPropertyDescriptor(navigator, "clipboard");
-  Object.defineProperty(navigator, "clipboard", {
-    configurable: true,
-    value: { writeText: copy },
-  });
-
-  try {
-    render(
-      <ToastProvider>
-        <LoginCard
-          stat={{
-            loading: false,
-            page: "content",
-            error: {
-              status: 403,
-              error: "access_denied",
-              code: 0,
-              error_description: "This account is not allowed to sign in to this application.",
+it("shows a scrollable owner list without exposing owner emails", async () => {
+  render(
+    <ToastProvider>
+      <LoginCard
+        stat={{
+          loading: false,
+          page: "content",
+          error: {
+            status: 403,
+            error: "access_denied",
+            code: 0,
+            error_description: "This account is not allowed to sign in to this application.",
+          },
+        }}
+        client={{
+          id: "client",
+          name: "Example app",
+          owners: [
+            {
+              id: "owner-one",
+              name: "Owner One",
+              picture: "/api/picture/owner-one",
             },
-          }}
-          client={{
-            id: "client",
-            name: "Example app",
-            owners: [
-              {
-                id: "owner-one",
-                name: "Owner One",
-                email: "owner@example.test",
-                picture: "/api/picture/owner-one",
-              },
-              {
-                id: "owner-two",
-                name: "Owner Two",
-                email: "second@example.test",
-                picture: null,
-              },
-            ],
-          }}
-          onLogout={vi.fn()}
-          onProfileReady={() => undefined}
-        />
-      </ToastProvider>,
-    );
+            {
+              id: "owner-two",
+              name: "Owner Two",
+              picture: null,
+            },
+          ],
+        }}
+        onLogout={vi.fn()}
+        onProfileReady={() => undefined}
+      />
+    </ToastProvider>,
+  );
 
-    fireEvent.click(screen.getByRole("button", { name: /application provider/ }));
-    const ownerList = await screen.findByRole("list", { name: "Application owners" });
-    expect(ownerList).toHaveClass("max-h-48", "overflow-y-auto");
-    expect(screen.getByText("Owner One")).toBeInTheDocument();
-    expect(screen.getByText("second@example.test")).toHaveClass("text-muted-foreground");
-    expect(document.querySelector('img[src="/api/picture/owner-one"]')).toBeInTheDocument();
-
-    fireEvent.click(screen.getByRole("button", { name: "Copy owner@example.test" }));
-    await waitFor(() => expect(copy).toHaveBeenCalledWith("owner@example.test"));
-  } finally {
-    if (clipboardDescriptor) {
-      Object.defineProperty(navigator, "clipboard", clipboardDescriptor);
-    } else {
-      Object.defineProperty(navigator, "clipboard", { configurable: true, value: undefined });
-    }
-  }
+  fireEvent.click(screen.getByRole("button", { name: /application provider/ }));
+  const ownerList = await screen.findByRole("list", { name: "Application owners" });
+  expect(ownerList).toHaveClass("max-h-48", "overflow-y-auto");
+  expect(screen.getByText("Owner One")).toBeInTheDocument();
+  expect(screen.getByText("Owner Two")).toBeInTheDocument();
+  expect(document.querySelector('img[src="/api/picture/owner-one"]')).toBeInTheDocument();
+  expect(screen.queryByRole("button", { name: /Copy/ })).not.toBeInTheDocument();
 });
 
 it("keeps the Why am I here copy generic when client metadata is unavailable", async () => {

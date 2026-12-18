@@ -1,6 +1,10 @@
 # Implement a backchannel logout receiver
 
-Register the resource audience with Basis Auth and configure the receiver with the resource's current secret and the Basis Auth internal API URL. A resource can have more than one callback URL; logout and access-token revocation events are delivered to every verified URL. In the portal, open **Resource Servers → Backchannel** for that audience and enter the receiver URLs one at a time. Use HTTPS or an HTTP URL whose hostname is exactly `localhost`, such as `http://localhost:4321/logout`. Every URL must be reachable from Basis Auth. The receiver must also be able to reach Basis Auth's internal listener.
+Register the resource audience with Basis Auth and configure the receiver with the resource's current secret and the Basis Auth internal API URL. A resource can have up to 10 callback URLs; logout and access-token revocation events are delivered to every verified URL. In the portal, open **Resource Servers → Backchannel** for that audience and enter the receiver URLs one at a time. Use HTTPS or an HTTP URL whose hostname is exactly `localhost`, such as `http://localhost:4321/logout`, with no credentials or fragment. Every URL must be reachable from Basis Auth, and every URL is verified before it is saved; there is no save-without-verification option. The receiver must also be able to reach Basis Auth's internal listener.
+
+Basis Auth fetches webhooks with SSRF-safe validation: public IP addresses are allowed by default, DNS answers are validated and pinned, redirects are not followed, and time/size caps apply. For private or loopback receivers (including local development), the operator must add the receiver hostname, `*.hostname` pattern, or CIDR to `OUTBOUND_PRIVATE_ALLOWLIST` (for example `localhost,127.0.0.1/32,::1/128`).
+
+Legacy `sk-1` resource secrets are rejected at startup and during verification. Rotate existing resources with `bun run resources:rotate-secret '<audience>'` (immediate replacement) or through the portal/management API (24-hour previous-secret overlap by default), then update the receiver before relying on the new value.
 
 ## Verify the webhook
 
@@ -47,13 +51,15 @@ async function validateWebhook({ internalApiUrl, audience, resourceSecret, nonce
 
 Basis Auth saves a URL after it receives both the receiver's `202` and valid proof. The previous list stays active if verification fails. Clearing the list takes effect immediately. URLs configured through `OIDC_RESOURCES_JSON` go through the same checks after the internal listener starts.
 
-Authorization-code sign-in works without a valid saved webhook. For those resources, newly issued access tokens have a maximum lifetime of 10 minutes across code exchange, refresh, and client credentials. To enable callback delivery and use the configured access-token lifetime, verify a webhook for the resource.
+Verification proof requests use the current resource credentials (`Authorization: Bearer <resource secret>` and `X-Basis-Resource: <URL-encoded audience>`). The retired `sk-1` secret is rejected.
+
+Authorization-code sign-in works without a valid saved webhook. For those resources, newly issued access tokens have a maximum lifetime of 10 minutes across code exchange, refresh, and client credentials. To enable callback delivery and use the configured access-token lifetime (default 60 minutes), verify a webhook for the resource.
 
 ## Receive logout events
 
 When Basis Auth delivers a logout, it sends a form-encoded `POST` to every verified URL with a `logout_token` field. Route `action=test` requests to the verification flow and `logout_token` requests to session termination.
 
-Verify the logout token signature against Basis Auth's `/oauth/jwks`. Require `alg=RS256`, `typ=logout+jwt`, the configured issuer, the resource audience, and a valid expiration. Basis Auth issues these tokens for two minutes and includes `sub`, `iat`, `jti`, and the `http://schemas.openid.net/event/backchannel-logout` event. End the local sessions for the verified `sub` and return `200` or `204`.
+Verify the logout token signature against Basis Auth's `/oauth/jwks`. Require `alg=RS256`, `typ=logout+jwt`, the configured issuer, the resource audience, and a valid expiration. Basis Auth issues these tokens for two minutes and includes `sub`, `iat`, `jti`, and the `http://schemas.openid.net/event/backchannel-logout` event. End the local sessions for the verified `sub` and return `200` or `204`. Logout deliveries are persisted in a durable outbox and retried with exponential backoff (up to `WEBHOOK_OUTBOX_MAX_ATTEMPTS`, default 10), so handle duplicate tokens with the same `jti` idempotently.
 
 ## Receive access-token revocations
 
@@ -63,8 +69,8 @@ The form body contains `action=revoke_access_token`, the revoked access token's 
 
 Verify `revocation_token` with `/oauth/jwks`. Require `alg=RS256`, `typ=at-revocation+jwt`, the configured issuer, your resource audience, and a valid expiration. The verified claims `access_token_jti` and `valid_after` must match the form fields. Use those signed claims to store the JTI in your denylist and reject matching access JWTs at or after `valid_after`. The signed `access_token_expires_at` claim is the old JWT's expiration in Unix seconds, or `null` for a session created before expiration tracking. When known, keep the entry through expiration plus your JWT verifier's clock tolerance.
 
-Return `200` or `204` after persisting the entry. Delivery may be retried, so handle duplicates by keeping the earliest revocation time for the JTI. Each event targets one access token. Continue to handle user-wide session termination through the existing `logout_token` flow.
+Return `200` or `204` after persisting the entry. Delivery is at-least-once and retried with exponential backoff (up to `WEBHOOK_OUTBOX_MAX_ATTEMPTS`, default 10), so handle duplicates by keeping the earliest revocation time for the JTI. Each event targets one access token. Continue to handle user-wide session termination through the existing `logout_token` flow. Revocation events for resources with no valid saved callback reach a terminal state without deliveries.
 
 Reject access tokens found in the denylist using the same public response as other invalid access tokens. Follow the [access-token rejection standard](../README.md#access-token-rejection) and keep any reason for the rejection in server-side console logs.
 
-The portal can list a user's active authorization sessions through `GET /internal/management/users/:userId/sessions` and end one through `DELETE /internal/management/users/:userId/sessions/:sessionId`. Both routes require the portal's resource credentials and a signed portal actor token. Users can manage their own sessions. Access to other users' sessions follows the portal's user read and update permissions. Ending a session disables its refresh grant and queues a revocation for its current access token with no grace period. Basis Auth attempts delivery to that session's resource before responding and retries failed deliveries.
+The portal can list a user's active authorization sessions through `GET /internal/management/users/:userId/sessions` and end one through `DELETE /internal/management/users/:userId/sessions/:sessionId`. Both routes require the portal's resource credentials and a signed portal actor token. Users can manage their own sessions. Access to other users' sessions follows the portal's user read and update permissions. Ending a session disables its refresh grant and queues a revocation for its current access token with no grace period. Basis Auth attempts delivery to that session's resource before responding and retries failed deliveries. Management actors can inspect webhook deliveries through `GET /internal/webhooks/deliveries` and retry one through `POST /internal/webhooks/deliveries/:id/retry` (`BiszPortal.Users.read` and `BiszPortal.Users.update` respectively). The internal logout route returns `204` when at least one immediate delivery succeeds and `502` when every immediate attempt fails while retries are queued.

@@ -1,7 +1,10 @@
 import { beforeAll, afterAll, describe, expect, it, vi } from "vitest";
 import { createHmac } from "node:crypto";
-import { eq } from "drizzle-orm";
-import { createLocalJWKSet, jwtVerify } from "jose";
+import { createServer } from "node:http";
+import { and, eq } from "drizzle-orm";
+import { createLocalJWKSet, exportJWK, generateKeyPair, jwtVerify, SignJWT } from "jose";
+import { createApp } from "../app.js";
+import { deriveAuditKey, deriveAuditKeys, createAuditService } from "../audit.js";
 import { loadConfig, type AppConfig } from "../config.js";
 import { createDatabase, type Database } from "../database/client.js";
 import { migrateDatabase } from "../database/migrate.js";
@@ -9,9 +12,12 @@ import { seedConfiguration } from "../database/seed.js";
 import { createEmailDomainService } from "../database/emailDomains.js";
 import {
   accessTokenRevocations,
+  auditEvents,
+  authSessions,
   authorizationSessions,
   defaultPermissions,
   emailDomainSuffixes,
+  federatedIdentities,
   oidcClientOrganizations,
   oidcClients,
   oidcPermissions,
@@ -22,6 +28,7 @@ import {
   userApplications,
   userPermissions,
   users,
+  webhookDeliveries,
 } from "../database/schema.js";
 import { createIdentityService, type IdentityService } from "../identity.js";
 import { createInternalApplicationService } from "../internal/applications.js";
@@ -32,12 +39,131 @@ import { createResourceVerifier } from "../internal/resource-auth.js";
 import { portalScopedDefaults } from "../internal/portal-permissions.js";
 import { createKeyService, type KeyService } from "./keys.js";
 import { hashToken } from "./crypto.js";
+import { createSessionService } from "./sessions.js";
 import { createLogoutService } from "./logout.js";
 import { createOAuthService, type OAuthService } from "./service.js";
 import { applyClientEdit, getClientDetail, listClients } from "../../scripts/clients.js";
 
 const runIntegration =
   process.env.RUN_POSTGRES_TESTS === "1" && Boolean(process.env.DATABASE_URL);
+
+async function startWebhookServer(
+  responder: (path: string, attempt: number, body: URLSearchParams) => number,
+): Promise<{
+  baseUrl: string;
+  requests: Array<{ path: string; body: URLSearchParams }>;
+  close: () => Promise<void>;
+}> {
+  const requests: Array<{ path: string; body: URLSearchParams }> = [];
+  const server = createServer(async (request, response) => {
+    let raw = "";
+    for await (const chunk of request) raw += String(chunk);
+    const path = request.url ?? "/";
+    const index = requests.length;
+    const body = new URLSearchParams(raw);
+    requests.push({ path, body });
+    response.statusCode = responder(path, index, body);
+    response.end();
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Webhook test server did not bind");
+  return {
+    baseUrl: `http://localhost:${address.port}`,
+    requests,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
+
+interface MockIdpCode {
+  nonce: string;
+  sub: string;
+  email: string;
+  emailVerified: boolean;
+  name?: string;
+}
+
+async function startMockIdp() {
+  const { publicKey, privateKey } = await generateKeyPair("RS256", { extractable: true });
+  const publicJwk = { ...(await exportJWK(publicKey)), kid: "mock-idp", alg: "RS256", use: "sig" };
+  const codes = new Map<string, MockIdpCode>();
+  let issuer = "";
+  const server = createServer(async (request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (request.method === "GET" && url.pathname === "/.well-known/openid-configuration") {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({
+        issuer,
+        authorization_endpoint: `${issuer}/authorize`,
+        token_endpoint: `${issuer}/token`,
+        userinfo_endpoint: `${issuer}/userinfo`,
+        jwks_uri: `${issuer}/jwks`,
+        response_types_supported: ["code"],
+        subject_types_supported: ["public"],
+        id_token_signing_alg_values_supported: ["RS256"],
+        token_endpoint_auth_methods_supported: ["client_secret_basic", "client_secret_post"],
+        scopes_supported: ["openid", "profile", "email"],
+      }));
+      return;
+    }
+    if (request.method === "GET" && url.pathname === "/jwks") {
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({ keys: [publicJwk] }));
+      return;
+    }
+    if (request.method === "POST" && url.pathname === "/token") {
+      let raw = "";
+      for await (const chunk of request) raw += String(chunk);
+      const form = new URLSearchParams(raw);
+      const codeValue = form.get("code") ?? "";
+      const entry = codes.get(codeValue);
+      codes.delete(codeValue);
+      if (!entry) {
+        response.statusCode = 400;
+        response.setHeader("content-type", "application/json");
+        response.end(JSON.stringify({ error: "invalid_grant" }));
+        return;
+      }
+      const idToken = await new SignJWT({
+        nonce: entry.nonce,
+        email: entry.email,
+        email_verified: entry.emailVerified,
+        ...(entry.name ? { name: entry.name } : {}),
+      })
+        .setProtectedHeader({ alg: "RS256", kid: "mock-idp", typ: "JWT" })
+        .setIssuer(issuer)
+        .setAudience("mock-client")
+        .setSubject(entry.sub)
+        .setIssuedAt()
+        .setExpirationTime("5m")
+        .sign(privateKey);
+      response.setHeader("content-type", "application/json");
+      response.end(JSON.stringify({
+        access_token: `mock-access-${entry.sub}`,
+        token_type: "Bearer",
+        expires_in: 300,
+        id_token: idToken,
+      }));
+      return;
+    }
+    response.statusCode = 401;
+    response.setHeader("content-type", "application/json");
+    response.end(JSON.stringify({ error: "invalid_token" }));
+  });
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const address = server.address();
+  if (!address || typeof address === "string") throw new Error("Mock IdP did not bind");
+  issuer = `http://localhost:${address.port}`;
+  return {
+    issuer,
+    issueCode(entry: MockIdpCode) {
+      const codeValue = `code-${crypto.randomUUID()}`;
+      codes.set(codeValue, entry);
+      return codeValue;
+    },
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  };
+}
 
 describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
   let db: Database;
@@ -47,6 +173,8 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
   let keys: KeyService;
   let oauth: OAuthService;
   let emailDomains: ReturnType<typeof createEmailDomainService>;
+  let webhookServer: Awaited<ReturnType<typeof startWebhookServer>>;
+  let webhookResponder: (path: string, attempt: number, body: URLSearchParams) => number = () => 204;
 
   const databaseUrl = process.env.DATABASE_URL!;
 
@@ -100,9 +228,14 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
     identity = createIdentityService(db, emailDomains, []);
     keys = await createKeyService(config, identity, db);
     oauth = createOAuthService(config, db, keys, identity);
+    process.env.OUTBOUND_PRIVATE_ALLOWLIST = process.env.OUTBOUND_PRIVATE_ALLOWLIST
+      ? `${process.env.OUTBOUND_PRIVATE_ALLOWLIST},localhost`
+      : "localhost";
+    webhookServer = await startWebhookServer((path, attempt, body) => webhookResponder(path, attempt, body));
   }, 120_000);
 
   afterAll(async () => {
+    await webhookServer?.close();
     await close?.();
   });
 
@@ -192,7 +325,8 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
     };
     const ownResource = { id: ownerId, permissions: othersOnly.permissions };
     const resourceWildcard = { id: otherId, permissions: ["BiszPortal.Resources.all"] };
-    const logoutUri = "http://localhost:4321/logout";
+    const logoutUri = `${webhookServer.baseUrl}/verify-logout`;
+    const changedUri = `${webhookServer.baseUrl}/changed`;
 
     try {
       await expect(applications.list(othersOnly)).resolves.toContainEqual(expect.objectContaining({ clientId }));
@@ -216,7 +350,10 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       expect(newSecret).toMatch(/^sk-[A-Za-z0-9_-]{43}$/);
       const [stored] = await db.select({ secretHash: resourceServers.secretHash }).from(resourceServers)
         .where(eq(resourceServers.audience, resourceId));
-      expect(stored?.secretHash).toMatch(/^scrypt:/);
+      expect(stored?.secretHash).toMatch(/^hmac-sha256:/);
+      await expect(verifyResource(resourceId, oldSecret)).resolves.toBe(true);
+      await db.update(resourceServers).set({ previousSecretExpiresAt: new Date(Date.now() - 1000) })
+        .where(eq(resourceServers.audience, resourceId));
       await expect(verifyResource(resourceId, oldSecret)).resolves.toBe(false);
       await expect(verifyResource(resourceId, newSecret)).resolves.toBe(true);
       await expect(applications.resourceDetail(resourceId, owner)).resolves.not.toHaveProperty("resourceSecret");
@@ -255,30 +392,29 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       const internalApp = createInternalApp({ verifyResource }, createInternalUserService(db, emailDomains), {
         applications, keys, clientId: "portal", audience: config.managementPortalAudience, scope: config.managementPortalScope,
       });
-      const fetch = vi.fn<typeof globalThis.fetch>();
-      vi.stubGlobal("fetch", fetch);
       const validate = (nonce: string, hash: string, secret = newSecret) =>
         internalApp.request("/internal/backchannel/validate", {
           method: "POST",
           headers: { authorization: `Bearer ${secret}`, "x-basis-resource": encodeURIComponent(resourceId) },
           body: new URLSearchParams({ nonce, challenge_hash: hash }),
         });
-      const proof = () => {
-        const params = fetch.mock.lastCall?.[1]?.body as URLSearchParams;
-        return {
-          nonce: params.get("nonce")!,
-          hash: createHmac("sha256", newSecret).update(params.get("challenge")!).digest("hex"),
-        };
+      webhookServer.requests.length = 0;
+      let changedCalls = 0;
+      webhookResponder = (servedPath, _attempt, body) => {
+        if (servedPath === "/changed") {
+          changedCalls += 1;
+          return changedCalls === 1 ? 200 : 202;
+        }
+        return body.get("action") === "test" ? 202 : 204;
       };
-      fetch.mockResolvedValueOnce(new Response(null, { status: 202 }));
       const saving = applications.setResourceLogoutUri(resourceId, resourceWildcard, logoutUri);
-      await vi.waitFor(() => expect(fetch).toHaveBeenCalledTimes(1));
-      expect(fetch).toHaveBeenCalledWith(logoutUri, expect.objectContaining({
-        method: "POST", redirect: "error",
-      }));
-      expect((fetch.mock.lastCall?.[1]?.body as URLSearchParams).get("action")).toBe("test");
+      await vi.waitFor(() => expect(webhookServer.requests.some((entry) => entry.path === "/verify-logout")).toBe(true));
+      const verificationRequest = webhookServer.requests.find((entry) => entry.path === "/verify-logout")!;
+      expect(verificationRequest.body.get("action")).toBe("test");
+      const nonce = verificationRequest.body.get("nonce")!;
+      const hash = createHmac("sha256", newSecret)
+        .update(verificationRequest.body.get("challenge")!).digest("hex");
       await expect(applications.resourceDetail(resourceId, owner)).resolves.toMatchObject({ backchannelLogoutUris: [] });
-      const { nonce, hash } = proof();
       expect((await validate(nonce, hash, oldSecret)).status).toBe(401);
       expect((await validate(nonce, "0".repeat(64))).status).toBe(400);
       expect(await backchannel.validate("wrong-audience", newSecret, nonce, hash)).toBe("invalid");
@@ -288,24 +424,22 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       await expect(saving).resolves.toEqual({ backchannelLogoutUris: [logoutUri] });
       expect((await validate(nonce, hash)).status).toBe(400);
 
-      const changedUri = "https://resource.example.test/replacement";
-      fetch.mockResolvedValueOnce(new Response(null, { status: 200 }));
       await expect(applications.setResourceLogoutUri(resourceId, owner, changedUri))
         .rejects.toMatchObject({ status: 502, code: "backchannel_test_failed" });
-      fetch.mockResolvedValueOnce(new Response(null, { status: 202 }));
       await expect(applications.setResourceLogoutUri(resourceId, owner, changedUri))
         .rejects.toMatchObject({ status: 504, code: "backchannel_timeout" });
-      const expired = proof();
-      const timeout = await validate(expired.nonce, expired.hash);
+      const changedRequest = webhookServer.requests.filter((entry) => entry.path === "/changed").at(-1)!;
+      const expiredHash = createHmac("sha256", newSecret)
+        .update(changedRequest.body.get("challenge")!).digest("hex");
+      const timeout = await validate(changedRequest.body.get("nonce")!, expiredHash);
       expect(timeout.status).toBe(408);
       expect(await timeout.json()).toEqual({ error: "timeout" });
 
-      fetch.mockResolvedValueOnce(new Response(null, { status: 204 }));
+      webhookServer.requests.length = 0;
       const logout = createLogoutService(db, { issueLogoutToken: vi.fn().mockResolvedValue("signed-token") });
       await expect(logout(ownerId, resourceId)).resolves.toBe("delivered");
-      expect(fetch).toHaveBeenLastCalledWith(logoutUri, expect.objectContaining({
-        method: "POST", body: new URLSearchParams({ logout_token: "signed-token" }),
-      }));
+      const delivered = webhookServer.requests.find((entry) => entry.path === "/verify-logout" && entry.body.has("logout_token"));
+      expect(delivered?.body.get("logout_token")).toBe("signed-token");
       await applications.setResourceLogoutUri(resourceId, owner, null);
       await expect(logout(ownerId, resourceId)).resolves.toBe("logout_not_configured");
 
@@ -313,7 +447,7 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       await applications.deleteResource(resourceId, owner);
       await expect(applications.resourceDetail(resourceId, owner)).rejects.toMatchObject({ status: 404 });
     } finally {
-      vi.unstubAllGlobals();
+      webhookResponder = () => 204;
       await db.delete(oidcClients).where(eq(oidcClients.clientId, clientId));
       await db.delete(resourceServers).where(eq(resourceServers.audience, resourceId));
       for (const id of ids) await db.delete(users).where(eq(users.id, id));
@@ -414,7 +548,7 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
 
   it("issues audience-bound tokens, rejects code replay, and detects refresh reuse", async () => {
     const resourceAudience = "urn:basis:api:projects";
-    const logoutUri = "https://projects.example.test/logout";
+    const logoutUri = `${webhookServer.baseUrl}/logout`;
     const setLogoutUri = (backchannelLogoutUris: string[]) =>
       db.update(resourceServers).set({ backchannelLogoutUris })
         .where(eq(resourceServers.audience, resourceAudience));
@@ -547,16 +681,6 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       .resolves.toEqual([expect.objectContaining({
         tokenHash: hashToken(String(otherTokens.refresh_token)), consumedAt: null,
       })]);
-    await expect(
-      oauth.exchangeAuthorizationCode({
-        code,
-        clientId: "portal",
-        clientSecret: "portal-secret-long-enough",
-        redirectUri: "https://portal.example.test/callback",
-        codeVerifier: verifier,
-      }),
-    ).rejects.toMatchObject({ error: "invalid_grant" });
-
     const firstRefresh = String(tokens.refresh_token);
     const refreshRequest = { refreshToken: firstRefresh, clientId: "portal", clientSecret: "portal-secret-long-enough" };
     const loadSession = () => db.select().from(authorizationSessions).where(eq(authorizationSessions.id, started.id));
@@ -564,10 +688,9 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
     expect(session).toMatchObject({
       userId: user.id, clientId: "portal", refreshExpiresAt: expect.any(Date), accessTokenJti: access.jti,
     });
-    using send = vi.spyOn(globalThis, "fetch")
-      .mockRejectedValueOnce(new Error("connection lost"))
-      .mockImplementation(async () => new Response(null, { status: 204 }));
     const beforeRefresh = Math.floor(Date.now() / 1000);
+    webhookServer.requests.length = 0;
+    webhookResponder = (_path, attempt) => attempt === 0 ? 500 : 204;
     const rotated = await oauth.exchangeRefreshToken(refreshRequest);
     expect(rotated.refresh_token).toEqual(expect.any(String));
     expect(rotated.refresh_token).not.toBe(firstRefresh);
@@ -581,11 +704,9 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       accessTokenJti: rotatedAccess.jti,
       accessTokenExpiresAt: new Date(rotatedAccess.exp * 1000),
     }]);
-    expect(send).toHaveBeenCalledTimes(1);
-    const callback = new Request(...send.mock.calls[0]!);
-    expect(callback.url).toBe(logoutUri);
-    expect(callback.method).toBe("POST");
-    const form = await callback.formData();
+    expect(webhookServer.requests).toHaveLength(1);
+    expect(webhookServer.requests[0]!.path).toBe("/logout");
+    const form = webhookServer.requests[0]!.body;
     expect(form.get("action")).toBe("revoke_access_token");
     expect(form.get("jti")).toBe(access.jti);
     const validAfter = Number(form.get("valid_after"));
@@ -597,8 +718,13 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
     expect(payload).toMatchObject({ access_token_jti: access.jti, valid_after: validAfter, access_token_expires_at: access.exp });
     await expect(keys.verifyAccessToken(String(tokens.access_token))).rejects.toThrow("revoked");
     await db.update(accessTokenRevocations).set({ nextAttemptAt: new Date(0) }).where(eq(accessTokenRevocations.jti, access.jti));
+    await db.update(webhookDeliveries).set({ nextAttemptAt: new Date(0) }).where(and(
+      eq(webhookDeliveries.audience, resourceAudience),
+      eq(webhookDeliveries.status, "pending"),
+    ));
     await oauth.flushAccessTokenRevocations();
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(webhookServer.requests).toHaveLength(2);
+    expect(webhookServer.requests[1]!.path).toBe("/logout");
     await expect(db.select().from(accessTokenRevocations).where(eq(accessTokenRevocations.jti, access.jti)))
       .resolves.toEqual([expect.objectContaining({ deliveredAt: expect.any(Date) })]);
     const sessionTokens = await db.select().from(refreshTokens).where(eq(refreshTokens.sessionId, session!.id));
@@ -637,49 +763,77 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
         clientSecret: "portal-secret-long-enough",
       }),
     ).rejects.toMatchObject({ error: "invalid_grant" });
-    expect(send).toHaveBeenCalledTimes(2);
+    expect(webhookServer.requests).toHaveLength(3);
+    await setLogoutUri([]);
+    await expect(
+      oauth.exchangeAuthorizationCode({
+        code,
+        clientId: "portal",
+        clientSecret: "portal-secret-long-enough",
+        redirectUri: "https://portal.example.test/callback",
+        codeVerifier: verifier,
+      }),
+    ).rejects.toMatchObject({ error: "invalid_grant" });
+    await expect(loadSession()).resolves.toEqual([expect.objectContaining({ revokedAt: expect.any(Date) })]);
+    webhookResponder = () => 204;
   });
 
   it("revokes an access token only for its issuing client and applies the configured grace period", async () => {
     const resource = "urn:basis:api:projects";
     const token = await keys.issueApplicationAccessToken({ clientId: "portal", resource, scopes: [] });
     const access = await keys.verifyAccessToken(token);
-    using send = vi.spyOn(globalThis, "fetch").mockImplementation(async () => new Response(null, { status: 204 }));
+    webhookServer.requests.length = 0;
+    webhookResponder = () => 204;
+    const uri = `${webhookServer.baseUrl}/logout-grace`;
+    await db.update(resourceServers).set({ backchannelLogoutUris: [uri] })
+      .where(eq(resourceServers.audience, resource));
     const graceSeconds = 60;
     const withGrace = createOAuthService({ ...config, accessTokenRevocationGraceSeconds: graceSeconds }, db, keys, identity);
-    await withGrace.revoke(token, "other-app", "other-app-secret-long-enough");
-    expect(send).not.toHaveBeenCalled();
+    try {
+      await withGrace.revoke(token, "other-app", "other-app-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(0);
 
-    const start = Math.floor(Date.now() / 1000);
-    await withGrace.revoke(token, "portal", "portal-secret-long-enough");
-    expect(send).toHaveBeenCalledTimes(1);
-    const form = await new Request(...send.mock.calls[0]!).formData();
-    expect(form.get("jti")).toBe(access.jti);
-    expect(Number(form.get("valid_after"))).toBeGreaterThanOrEqual(start + graceSeconds);
-    await expect(keys.verifyAccessToken(token)).resolves.toMatchObject({ jti: access.jti });
+      const start = Math.floor(Date.now() / 1000);
+      await withGrace.revoke(token, "portal", "portal-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(1);
+      const form = webhookServer.requests[0]!.body;
+      expect(form.get("jti")).toBe(access.jti);
+      expect(Number(form.get("valid_after"))).toBeGreaterThanOrEqual(start + graceSeconds);
+      await expect(keys.verifyAccessToken(token)).resolves.toMatchObject({ jti: access.jti });
 
-    await db.update(accessTokenRevocations).set({ validAfter: new Date(0) }).where(eq(accessTokenRevocations.jti, access.jti));
-    await expect(keys.verifyAccessToken(token)).rejects.toThrow("revoked");
-    await withGrace.revoke(token, "portal", "portal-secret-long-enough");
-    expect(send).toHaveBeenCalledTimes(1);
+      await db.update(accessTokenRevocations).set({ validAfter: new Date(0) }).where(eq(accessTokenRevocations.jti, access.jti));
+      await expect(keys.verifyAccessToken(token)).rejects.toThrow("revoked");
+      await withGrace.revoke(token, "portal", "portal-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(1);
+    } finally {
+      await db.update(resourceServers).set({ backchannelLogoutUris: [] })
+        .where(eq(resourceServers.audience, resource));
+      await db.delete(accessTokenRevocations).where(eq(accessTokenRevocations.jti, access.jti));
+    }
   });
 
   it("fans out access-token revocations and retries only failed webhooks", async () => {
     const resource = "urn:basis:api:projects";
-    const first = "https://projects.example.test/logout";
-    const second = "https://projects.example.test/backup-logout";
+    const first = `${webhookServer.baseUrl}/fanout-logout`;
+    const second = `${webhookServer.baseUrl}/backup-logout`;
     await db.update(resourceServers).set({ backchannelLogoutUris: [first, second] })
       .where(eq(resourceServers.audience, resource));
     const token = await keys.issueApplicationAccessToken({ clientId: "portal", resource, scopes: [] });
     const access = await keys.verifyAccessToken(token);
+    webhookServer.requests.length = 0;
+    let backupAttempts = 0;
+    webhookResponder = (path) => {
+      if (path.includes("backup")) {
+        backupAttempts += 1;
+        return backupAttempts === 1 ? 500 : 204;
+      }
+      return 204;
+    };
     try {
-      using send = vi.spyOn(globalThis, "fetch")
-        .mockResolvedValueOnce(new Response(null, { status: 204 }))
-        .mockResolvedValueOnce(new Response(null, { status: 500 }))
-        .mockResolvedValueOnce(new Response(null, { status: 204 }));
       const service = createOAuthService(config, db, keys, identity);
       await service.revoke(token, "portal", "portal-secret-long-enough");
-      expect(send.mock.calls.map(([target]) => String(target))).toEqual([first, second]);
+      expect(webhookServer.requests.map((entry) => entry.path).sort())
+        .toEqual(["/backup-logout", "/fanout-logout"]);
 
       const [pending] = await db.select().from(accessTokenRevocations)
         .where(eq(accessTokenRevocations.jti, access.jti));
@@ -687,16 +841,20 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
 
       await db.update(accessTokenRevocations).set({ nextAttemptAt: new Date(0) })
         .where(eq(accessTokenRevocations.jti, access.jti));
+      await db.update(webhookDeliveries).set({ nextAttemptAt: new Date(0) })
+        .where(and(eq(webhookDeliveries.audience, resource), eq(webhookDeliveries.status, "pending")));
       await service.flushAccessTokenRevocations();
-      expect(send).toHaveBeenCalledTimes(3);
-      expect(String(send.mock.calls[2]![0])).toBe(second);
+      expect(webhookServer.requests).toHaveLength(3);
+      expect(webhookServer.requests[2]!.path).toBe("/backup-logout");
 
       const [delivered] = await db.select().from(accessTokenRevocations)
         .where(eq(accessTokenRevocations.jti, access.jti));
       expect(delivered?.deliveredUris).toEqual(expect.arrayContaining([first, second]));
       expect(delivered?.deliveredAt).toBeInstanceOf(Date);
     } finally {
+      webhookResponder = () => 204;
       await db.delete(accessTokenRevocations).where(eq(accessTokenRevocations.jti, access.jti));
+      await db.delete(webhookDeliveries).where(eq(webhookDeliveries.audience, resource));
       await db.update(resourceServers).set({ backchannelLogoutUris: [] })
         .where(eq(resourceServers.audience, resource));
     }
@@ -762,5 +920,320 @@ describe.skipIf(!runIntegration)("OAuth flow with PostgreSQL", () => {
       hasSecret: true,
       updatedAt: expect.any(String),
     });
+  });
+
+  it("cancels queued webhook deliveries when a callback is removed", async () => {
+    const resource = "urn:basis:api:projects";
+    const first = `${webhookServer.baseUrl}/cancel-first`;
+    const second = `${webhookServer.baseUrl}/cancel-second`;
+    await db.update(resourceServers).set({ backchannelLogoutUris: [first, second] })
+      .where(eq(resourceServers.audience, resource));
+    const token = await keys.issueApplicationAccessToken({ clientId: "portal", resource, scopes: [] });
+    const access = await keys.verifyAccessToken(token);
+    webhookServer.requests.length = 0;
+    webhookResponder = () => 500;
+    try {
+      const service = createOAuthService(config, db, keys, identity);
+      await service.revoke(token, "portal", "portal-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(2);
+
+      await db.update(resourceServers).set({ backchannelLogoutUris: [first] })
+        .where(eq(resourceServers.audience, resource));
+      await db.update(webhookDeliveries).set({ nextAttemptAt: new Date(0) }).where(and(
+        eq(webhookDeliveries.audience, resource),
+        eq(webhookDeliveries.status, "pending"),
+      ));
+      await db.update(accessTokenRevocations).set({ nextAttemptAt: new Date(0) })
+        .where(eq(accessTokenRevocations.jti, access.jti));
+      webhookResponder = () => 204;
+      await service.flushAccessTokenRevocations();
+
+      expect(webhookServer.requests.filter((entry) => entry.path === "/cancel-second")).toHaveLength(1);
+      expect(webhookServer.requests.filter((entry) => entry.path === "/cancel-first")).toHaveLength(2);
+      const [cancelled] = await db.select().from(webhookDeliveries).where(and(
+        eq(webhookDeliveries.audience, resource),
+        eq(webhookDeliveries.uri, second),
+      ));
+      expect(cancelled?.status).toBe("cancelled");
+      const [delivered] = await db.select().from(accessTokenRevocations)
+        .where(eq(accessTokenRevocations.jti, access.jti));
+      expect(delivered).toMatchObject({ deliveredUris: [first], deliveredAt: expect.any(Date) });
+    } finally {
+      webhookResponder = () => 204;
+      await db.delete(webhookDeliveries).where(eq(webhookDeliveries.audience, resource));
+      await db.delete(accessTokenRevocations).where(eq(accessTokenRevocations.jti, access.jti));
+      await db.update(resourceServers).set({ backchannelLogoutUris: [] })
+        .where(eq(resourceServers.audience, resource));
+    }
+  });
+
+  it("delivers an earlier valid_after when a token is re-revoked during grace", async () => {
+    const resource = "urn:basis:api:projects";
+    const uri = `${webhookServer.baseUrl}/re-revoke`;
+    await db.update(resourceServers).set({ backchannelLogoutUris: [uri] })
+      .where(eq(resourceServers.audience, resource));
+    const token = await keys.issueApplicationAccessToken({ clientId: "portal", resource, scopes: [] });
+    const access = await keys.verifyAccessToken(token);
+    webhookServer.requests.length = 0;
+    webhookResponder = () => 204;
+    try {
+      const withGrace = createOAuthService({ ...config, accessTokenRevocationGraceSeconds: 60 }, db, keys, identity);
+      await withGrace.revoke(token, "portal", "portal-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(1);
+      const firstValidAfter = Number(webhookServer.requests[0]!.body.get("valid_after"));
+
+      await new Promise((resolve) => setTimeout(resolve, 1100));
+      const immediate = createOAuthService({ ...config, accessTokenRevocationGraceSeconds: 0 }, db, keys, identity);
+      await immediate.revoke(token, "portal", "portal-secret-long-enough");
+      expect(webhookServer.requests).toHaveLength(2);
+      const secondValidAfter = Number(webhookServer.requests[1]!.body.get("valid_after"));
+      expect(secondValidAfter).toBeLessThan(firstValidAfter);
+      const [delivered] = await db.select().from(accessTokenRevocations)
+        .where(eq(accessTokenRevocations.jti, access.jti));
+      expect(delivered).toMatchObject({ deliveredUris: [uri], deliveredAt: expect.any(Date) });
+    } finally {
+      await db.delete(webhookDeliveries).where(eq(webhookDeliveries.audience, resource));
+      await db.delete(accessTokenRevocations).where(eq(accessTokenRevocations.jti, access.jti));
+      await db.update(resourceServers).set({ backchannelLogoutUris: [] })
+        .where(eq(resourceServers.audience, resource));
+    }
+  });
+
+  it("federates login through a configured OIDC provider and links identities explicitly", async () => {
+    const idp = await startMockIdp();
+    const federationConfig: AppConfig = {
+      ...config,
+      features: { ...config.features, federation: true, accountCenter: true },
+      federationProviders: [{
+        id: "mockidp",
+        name: "Mock IdP",
+        issuer: idp.issuer,
+        clientId: "mock-client",
+        clientSecret: "mock-client-secret-value",
+        scopes: "openid profile email",
+        organizationIds: ["cbc6e1e2-a6bb-4002-bbdc-6da892a051a7"],
+        autoProvision: true,
+      }],
+    };
+    const fedSessions = createSessionService(db);
+    const federationApp = createApp(
+      federationConfig, oauth, keys, fedSessions, identity,
+      {} as never, undefined, undefined, db,
+    );
+    const createdUserIds: string[] = [];
+    try {
+      const email = `fed-${crypto.randomUUID()}@basis-global.com`;
+      const federationSubject = `fed-sub-${crypto.randomUUID()}`;
+      const started = await oauth.startAuthorization({
+        initialUri: "/oauth/authorize",
+        clientId: "portal",
+        redirectUri: "https://portal.example.test/callback",
+        responseType: "code",
+        scope: "openid profile email",
+        resources: ["urn:basis:api:projects"],
+        state: "federation-state",
+        nonce: "federation-nonce",
+        codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        codeChallengeMethod: "S256",
+      });
+      const startResponse = await federationApp.request("/oauth/federation/mockidp/start", {
+        headers: { Cookie: `basis_bridge_id=${started.interactionToken}` },
+      });
+      expect(startResponse.status).toBe(302);
+      const authorizationUrl = new URL(startResponse.headers.get("location")!);
+      expect(authorizationUrl.origin).toBe(idp.issuer);
+      const state = authorizationUrl.searchParams.get("state")!;
+      const nonce = authorizationUrl.searchParams.get("nonce")!;
+      const code = idp.issueCode({
+        nonce,
+        sub: federationSubject,
+        email,
+        emailVerified: true,
+        name: "Federated User",
+      });
+      const callback = await federationApp.request(
+        `/oauth/callback/federation/mockidp?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `basis_bridge_id=${started.interactionToken}` } },
+      );
+      expect(callback.status).toBe(303);
+      expect(callback.headers.get("location")).toBe("/oauth/authorize");
+      const ssoCookie = callback.headers.getSetCookie().find((value) => value.startsWith("basis_sso="));
+      expect(ssoCookie).toContain("HttpOnly");
+      const [federatedUser] = await db.select().from(users).where(eq(users.email, email));
+      expect(federatedUser).toMatchObject({ provider: "federation:mockidp", email });
+      createdUserIds.push(federatedUser!.id);
+      const [linkedIdentity] = await db.select().from(federatedIdentities).where(and(
+        eq(federatedIdentities.providerId, "mockidp"),
+        eq(federatedIdentities.subject, federationSubject),
+      ));
+      expect(linkedIdentity?.userId).toBe(federatedUser!.id);
+
+      const replay = await federationApp.request(
+        `/oauth/callback/federation/mockidp?code=${encodeURIComponent(code)}&state=${encodeURIComponent(state)}`,
+        { headers: { Cookie: `basis_bridge_id=${started.interactionToken}` } },
+      );
+      expect(replay.status).toBe(303);
+      expect(replay.headers.get("set-cookie") ?? "").not.toContain("basis_sso=");
+
+      const linkEmail = `link-${crypto.randomUUID()}@basis-global.com`;
+      const existingUser = await identity.upsertFromMicrosoft({
+        provider: "basischina-microsoft",
+        issuer: "https://login.microsoftonline.com/tenant/v2.0",
+        subject: `ms-${crypto.randomUUID()}`,
+        email: linkEmail,
+        displayName: "Link User",
+      });
+      createdUserIds.push(existingUser.id);
+      const ssoToken = await fedSessions.create(existingUser.id);
+      const origin = new URL(config.issuer).origin;
+      const linkStart = await federationApp.request("/account/linked-identities/mockidp/start", {
+        method: "POST",
+        headers: { Cookie: `basis_sso=${ssoToken}`, Origin: origin },
+      });
+      expect(linkStart.status).toBe(200);
+      const { redirectTo } = await linkStart.json() as { redirectTo: string };
+      const linkUrl = new URL(redirectTo);
+      const linkState = linkUrl.searchParams.get("state")!;
+      const linkNonce = linkUrl.searchParams.get("nonce")!;
+      const linkSubject = `link-sub-${crypto.randomUUID()}`;
+      const linkCode = idp.issueCode({
+        nonce: linkNonce,
+        sub: linkSubject,
+        email: linkEmail,
+        emailVerified: true,
+      });
+      const linkCallback = await federationApp.request(
+        `/oauth/callback/federation/mockidp?code=${encodeURIComponent(linkCode)}&state=${encodeURIComponent(linkState)}`,
+        { headers: { Cookie: `basis_sso=${ssoToken}` } },
+      );
+      expect(linkCallback.status).toBe(303);
+      expect(linkCallback.headers.get("location")).toBe("/account?linked=mockidp");
+      const [linked] = await db.select().from(federatedIdentities).where(and(
+        eq(federatedIdentities.providerId, "mockidp"),
+        eq(federatedIdentities.subject, linkSubject),
+      ));
+      expect(linked?.userId).toBe(existingUser.id);
+      const summaryResponse = await federationApp.request("/account/summary", {
+        headers: { Cookie: `basis_sso=${ssoToken}` },
+      });
+      expect(summaryResponse.status).toBe(200);
+      const summary = await summaryResponse.json() as {
+        federation: { linkedIdentities: Array<{ providerId: string; email: string; id: string }> };
+      };
+      expect(summary.federation.linkedIdentities).toEqual(expect.arrayContaining([
+        expect.objectContaining({ providerId: "mockidp", email: linkEmail }),
+      ]));
+      const unlink = await federationApp.request(
+        `/account/linked-identities/${linked!.id}`,
+        { method: "DELETE", headers: { Cookie: `basis_sso=${ssoToken}`, Origin: origin } },
+      );
+      expect(unlink.status).toBe(200);
+      await expect(db.select().from(federatedIdentities).where(eq(federatedIdentities.id, linked!.id)))
+        .resolves.toEqual([]);
+    } finally {
+      for (const id of createdUserIds) await db.delete(users).where(eq(users.id, id));
+      await idp.close();
+    }
+  });
+
+  it("re-checks federation provider organization restrictions for login auto-provisioning", async () => {
+    const idp = await startMockIdp();
+    const organizationRecordId = crypto.randomUUID();
+    const restrictedOrganizationId = crypto.randomUUID();
+    const suffix = `restricted-${crypto.randomUUID()}.example.test`;
+    const federationConfig: AppConfig = {
+      ...config,
+      features: { ...config.features, federation: true, accountCenter: true },
+      federationProviders: [{
+        id: "mockidp",
+        name: "Mock IdP",
+        issuer: idp.issuer,
+        clientId: "mock-client",
+        clientSecret: "mock-client-secret-value",
+        scopes: "openid profile email",
+        organizationIds: ["cbc6e1e2-a6bb-4002-bbdc-6da892a051a7"],
+        autoProvision: true,
+      }],
+    };
+    const fedSessions = createSessionService(db);
+    const federationApp = createApp(
+      federationConfig, oauth, keys, fedSessions, identity,
+      {} as never, undefined, undefined, db,
+    );
+    try {
+      await db.insert(organizations).values({
+        id: organizationRecordId,
+        organizationId: restrictedOrganizationId,
+      });
+      await db.insert(emailDomainSuffixes).values({
+        id: crypto.randomUUID(),
+        suffix,
+        organizationId: organizationRecordId,
+      });
+      await db.insert(oidcClientOrganizations).values({
+        clientId: "portal",
+        organizationId: organizationRecordId,
+      });
+      oauth.invalidateClient("portal");
+      const started = await oauth.startAuthorization({
+        initialUri: "/oauth/authorize",
+        clientId: "portal",
+        redirectUri: "https://portal.example.test/callback",
+        responseType: "code",
+        scope: "openid profile email",
+        resources: ["urn:basis:api:projects"],
+        state: "restricted-state",
+        nonce: "restricted-nonce",
+        codeChallenge: "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM",
+        codeChallengeMethod: "S256",
+      });
+      const startResponse = await federationApp.request("/oauth/federation/mockidp/start", {
+        headers: { Cookie: `basis_bridge_id=${started.interactionToken}` },
+      });
+      expect(startResponse.status).toBe(302);
+      const authorizationUrl = new URL(startResponse.headers.get("location")!);
+      const email = `restricted-${crypto.randomUUID()}@${suffix}`;
+      const code = idp.issueCode({
+        nonce: authorizationUrl.searchParams.get("nonce")!,
+        sub: `restricted-sub-${crypto.randomUUID()}`,
+        email,
+        emailVerified: true,
+      });
+      const callback = await federationApp.request(
+        `/oauth/callback/federation/mockidp?code=${encodeURIComponent(code)}&state=${encodeURIComponent(authorizationUrl.searchParams.get("state")!)}`,
+        { headers: { Cookie: `basis_bridge_id=${started.interactionToken}` } },
+      );
+      expect(callback.status).toBe(303);
+      expect(callback.headers.get("location")).toBe("/oauth/authorize");
+      const errorCookie = callback.headers.getSetCookie()
+        .find((value) => value.startsWith("basis_bridge_error="));
+      const encoded = errorCookie?.match(/^basis_bridge_error=([^;]+)/)?.[1];
+      const error = JSON.parse(Buffer.from(decodeURIComponent(encoded!), "base64").toString("utf8")) as { error: string };
+      expect(error.error).toBe("access_denied");
+      expect(callback.headers.getSetCookie().some((value) => value.startsWith("basis_sso="))).toBe(false);
+      await expect(db.select().from(users).where(eq(users.email, email))).resolves.toEqual([]);
+    } finally {
+      await db.delete(oidcClientOrganizations).where(eq(oidcClientOrganizations.organizationId, organizationRecordId));
+      await db.delete(emailDomainSuffixes).where(eq(emailDomainSuffixes.suffix, suffix));
+      await db.delete(organizations).where(eq(organizations.id, organizationRecordId));
+      oauth.invalidateClient("portal");
+      await idp.close();
+    }
+  });
+
+  it("anchors the audit chain with an external checkpoint and detects tampering", async () => {
+    const audit = createAuditService(db, {
+      key: deriveAuditKey(config.cookieKeys),
+      verificationKeys: deriveAuditKeys(config.cookieKeys),
+    });
+    await audit.log({ actorType: "system", action: "integration.audit.one" });
+    await audit.log({ actorType: "system", action: "integration.audit.two" });
+    const checkpoint = await audit.checkpoint();
+    expect(checkpoint.lastId).toBeGreaterThan(0);
+    await expect(audit.verifyChain({ checkpoint: checkpoint.checkpoint }))
+      .resolves.toEqual({ valid: true, checked: expect.any(Number) });
+    await db.update(auditEvents).set({ metadata: { tampered: true } })
+      .where(eq(auditEvents.id, checkpoint.lastId));
+    expect((await audit.verifyChain({ checkpoint: checkpoint.checkpoint })).valid).toBe(false);
   });
 });

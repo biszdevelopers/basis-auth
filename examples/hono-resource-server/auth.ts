@@ -1,5 +1,6 @@
 import type { MiddlewareHandler } from "hono";
 import { createRemoteJWKSet, jwtVerify, type JWTPayload } from "jose";
+import { verifyDpopProof } from "./dpop.js";
 
 export interface BasisAccessToken extends JWTPayload {
   sub: string;
@@ -8,6 +9,7 @@ export interface BasisAccessToken extends JWTPayload {
   permissions: string[];
   jti: string;
   iat: number;
+  cnf?: { jkt: string };
 }
 
 export interface TokenSubjectState {
@@ -32,8 +34,8 @@ export function basisAuth(options: {
   return async (c, next) => {
     const authorization = c.req.header("authorization");
     try {
-      const token = authorization?.match(/^Bearer ([^\s]+)$/i)?.[1];
-      if (!token) throw new Error("Missing bearer access token");
+      const token = authorization?.match(/^(?:Bearer|DPoP) ([^\s]+)$/i)?.[1];
+      if (!token) throw new Error("Missing access token");
       const { payload } = await jwtVerify(token, jwks, {
         algorithms: ["RS256"],
         issuer,
@@ -51,6 +53,20 @@ export function basisAuth(options: {
         typeof payload.iat !== "number"
       ) {
         throw new Error("Required access-token claims are missing");
+      }
+      const cnf = (payload as { cnf?: { jkt?: unknown } }).cnf;
+      if (cnf) {
+        if (typeof cnf.jkt !== "string" || !cnf.jkt) throw new Error("Invalid DPoP binding");
+        const proof = c.req.header("dpop");
+        if (!proof) throw new Error("DPoP proof is required");
+        const requestUrl = new URL(c.req.url);
+        const verified = await verifyDpopProof({
+          proof,
+          method: c.req.method,
+          url: `${requestUrl.origin}${requestUrl.pathname}`,
+          accessToken: token,
+        });
+        if (verified.jkt !== cnf.jkt) throw new Error("DPoP key does not match token binding");
       }
       if (options.loadTokenSubject) {
         const subject = await options.loadTokenSubject(payload.sub);

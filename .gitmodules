@@ -1,3 +1,6 @@
 [submodule "docs"]
 	path = docs
 	url = ../basis-docs.git
+[submodule "packages/basis-schema"]
+	path = packages/basis-schema
+	url = ../../biszdevelopers/basis-schema.git

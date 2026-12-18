@@ -78,12 +78,16 @@ describe("clientIp", () => {
     return { req: { header: (name: string) => headers[name] ?? null } } as unknown as Parameters<typeof clientIp>[0];
   }
 
-  it("prefers the first X-Forwarded-For address from a trusted proxy", () => {
-    expect(clientIp(ctxWith({ "x-forwarded-for": "1.2.3.4, 5.6.7.8" }), "127.0.0.1")).toBe("1.2.3.4");
+  it("uses the rightmost untrusted X-Forwarded-For address from a trusted proxy", () => {
+    expect(clientIp(ctxWith({ "x-forwarded-for": "1.2.3.4, 5.6.7.8" }), "127.0.0.1")).toBe("5.6.7.8");
   });
 
   it("falls back to X-Real-IP from a trusted proxy", () => {
-    expect(clientIp(ctxWith({ "x-real-ip": "9.9.9.9" }), "10.0.0.2")).toBe("9.9.9.9");
+    expect(clientIp(
+      ctxWith({ "x-real-ip": "9.9.9.9" }),
+      "10.0.0.2",
+      ["10.0.0.0/8"],
+    )).toBe("9.9.9.9");
   });
 
   it("ignores forwarded headers from an untrusted client", () => {
@@ -179,8 +183,12 @@ describe("clientIp — doubled battery", () => {
     return { req: { header: (name: string) => headers[name] ?? null } } as unknown as Parameters<typeof clientIp>[0];
   }
 
-  it("trims whitespace from the forwarded address", () => {
-    expect(clientIp(ctxWith({ "x-forwarded-for": "  10.0.0.1 , 10.0.0.2" }), "127.0.0.1")).toBe("10.0.0.1");
+  it("trims whitespace from the forwarded chain and skips trusted hops", () => {
+    expect(clientIp(
+      ctxWith({ "x-forwarded-for": "  10.0.0.1 , 10.0.0.2" }),
+      "127.0.0.1",
+      ["127.0.0.1/8", "10.0.0.0/8"],
+    )).toBe("10.0.0.1");
   });
 
   it("prefers X-Forwarded-For over X-Real-IP", () => {
@@ -194,7 +202,11 @@ describe("clientIp — doubled battery", () => {
     expect(clientIp(ctxWith({ "x-real-ip": "" }), "127.0.0.1")).toBe("127.0.0.1");
   });
 
-  it("treats private IPv6 addresses as trusted proxies", () => {
-    expect(clientIp(ctxWith({ "x-forwarded-for": "1.1.1.1" }), "fd00::1")).toBe("1.1.1.1");
+  it("trusts private IPv6 addresses only when configured", () => {
+    expect(clientIp(
+      ctxWith({ "x-forwarded-for": "1.1.1.1" }),
+      "fd00::1",
+      ["fd00::/8"],
+    )).toBe("1.1.1.1");
   });
 });

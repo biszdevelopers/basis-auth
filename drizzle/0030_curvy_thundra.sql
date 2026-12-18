@@ -1,0 +1,1 @@
+ALTER TABLE "authorization_requests" ADD COLUMN "login_hint" text;

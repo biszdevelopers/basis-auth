@@ -9,6 +9,7 @@ export default defineConfig({
   },
   test: {
     environment: "node",
+    exclude: ["**/node_modules/**", "**/dist/**", "packages/**"],
     coverage: {
       provider: "v8",
       include: [

@@ -1,9 +1,10 @@
-import { and, eq, isNull, lte, sql } from "drizzle-orm";
-import { backchannelLogoutUriSchema } from "../config.js";
+import { randomUUID } from "node:crypto";
+import { and, eq, isNull, lte, or, sql } from "drizzle-orm";
 import type { Database } from "../database/client.js";
 import { accessTokenRevocations, resourceServers } from "../database/schema.js";
 import type { KeyService } from "./keys.js";
-import { postBackchannel } from "./logout.js";
+import { backchannelLogoutUriSchema } from "../config.js";
+import { createWebhookOutbox } from "./webhook-outbox.js";
 
 const DELIVERY_RETRY_MS = 15_000;
 const EXPIRATION_RETENTION_MS = 5 * 60 * 1000;
@@ -36,7 +37,9 @@ export async function isAccessTokenRevoked(db: Pick<Database, "select">, jti: st
   return Boolean(entry);
 }
 
-export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<KeyService, "issueAccessTokenRevocation">) {
+export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<KeyService, "issueAccessTokenRevocation" | "issueLogoutToken">) {
+  const outbox = createWebhookOutbox(db, keys);
+
   async function deliver(jti: string) {
     try {
       const now = new Date();
@@ -52,7 +55,11 @@ export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<Key
       const [resource] = await db.select({ uris: resourceServers.backchannelLogoutUris }).from(resourceServers)
         .where(eq(resourceServers.audience, event.audience));
       const uris = (resource?.uris ?? []).filter((uri) => backchannelLogoutUriSchema.safeParse(uri).success);
-      if (!uris.length) return;
+      if (!uris.length) {
+        await db.update(accessTokenRevocations).set({ deliveredAt: new Date() })
+          .where(and(eq(accessTokenRevocations.jti, jti), eq(accessTokenRevocations.validAfter, event.validAfter)));
+        return;
+      }
       const alreadyDelivered = new Set(event.deliveredUris);
       const pending = uris.filter((uri) => !alreadyDelivered.has(uri));
       if (!pending.length) {
@@ -63,21 +70,18 @@ export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<Key
 
       const validAfter = event.validAfter.getTime() / 1000;
       const expiresAt = event.expiresAt ? event.expiresAt.getTime() / 1000 : null;
-      const token = await keys.issueAccessTokenRevocation({ audience: event.audience, jti, validAfter, expiresAt });
-      const body = new URLSearchParams({
-        action: "revoke_access_token",
+      const result = await outbox.dispatch({
+        type: "revocation",
+        audience: event.audience,
         jti,
-        valid_after: String(validAfter),
-        revocation_token: token,
-      });
-      const results = await Promise.all(pending.map((uri) => postBackchannel(uri, body)));
-      pending.forEach((uri, index) => {
-        if (results[index]) alreadyDelivered.add(uri);
-      });
-      const allDelivered = uris.every((uri) => alreadyDelivered.has(uri));
+        validAfter,
+        expiresAt,
+      }, pending);
+      const delivered = new Set([...alreadyDelivered, ...result.deliveredUris]);
+      const allDelivered = uris.every((uri) => delivered.has(uri));
       await db.update(accessTokenRevocations).set({
-        deliveredUris: [...alreadyDelivered],
-        ...(allDelivered ? { deliveredAt: new Date() } : {}),
+        deliveredUris: [...delivered],
+        deliveredAt: allDelivered ? new Date() : null,
       }).where(and(
         eq(accessTokenRevocations.jti, jti),
         eq(accessTokenRevocations.validAfter, event.validAfter),
@@ -89,12 +93,17 @@ export function createAccessTokenRevocationDelivery(db: Database, keys: Pick<Key
   }
 
   async function flush() {
+    const cutoff = new Date(Date.now() - EXPIRATION_RETENTION_MS);
     await db.delete(accessTokenRevocations)
-      .where(lte(accessTokenRevocations.expiresAt, new Date(Date.now() - EXPIRATION_RETENTION_MS)));
+      .where(or(
+        lte(accessTokenRevocations.expiresAt, cutoff),
+        and(isNull(accessTokenRevocations.expiresAt), lte(accessTokenRevocations.validAfter, cutoff)),
+      ));
     const pending = await db.select({ jti: accessTokenRevocations.jti }).from(accessTokenRevocations)
       .where(and(isNull(accessTokenRevocations.deliveredAt), lte(accessTokenRevocations.nextAttemptAt, new Date())))
       .orderBy(accessTokenRevocations.nextAttemptAt).limit(10);
     await Promise.all(pending.map(({ jti }) => deliver(jti)));
+    await outbox.flush(20);
   }
 
   return { deliver, flush };
